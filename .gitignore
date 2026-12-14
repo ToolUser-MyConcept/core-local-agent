@@ -37,3 +37,7 @@ ship_tmp/
 frontend/node_modules/
 frontend/dist/
 frontend/public/orb/
+
+# v2 Rust 构建产物
+src-tauri/target/
+src-tauri/gen/
