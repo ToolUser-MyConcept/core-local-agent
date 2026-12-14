@@ -61,5 +61,5 @@ python code\agent\agent.py
 ## 许可证
 
 非商业开源，无商业目的推广、不收费。自身代码 CC BY-NC 4.0
-（见 `LICENSE`，发布前待作者最终确认）；第三方组件与模型来源、
+（见 `LICENSE`，作者已定稿）；第三方组件与模型来源、
 原许可证见 `ATTRIBUTION.md`。

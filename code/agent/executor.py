@@ -26,7 +26,8 @@ AUDIT_PATH = os.path.join(config.AGENT_DIR, "audit.log")
 AUDIT_MAX_BYTES = 5 * 1024 * 1024
 AUDIT_KEEP = 5
 AUDIT_KEEP_DAYS = 30
-MCP_MANIFEST_PATH = r"D:\wbagent\tools\mcp\manifest.json"
+MCP_MANIFEST_PATH = os.path.join(
+    config.REPO_ROOT, "tools", "mcp", "manifest.json")
 MAX_OUTPUT = 12000
 MAX_CMD_CHARS = 8000        # P2：单条命令长度上限
 MAX_WRITE_CHARS = 200000    # P2：单次写文件字符上限
@@ -226,7 +227,7 @@ def write_file(path, content, cfg, approve=None, append=False):
     if why:
         audit("write_file", path, cfg.get("permission_mode"), "hard-denied:" + why)
         return "硬拦截：%s。任何档位都不执行。" % why
-    roots = cfg.get("write_roots") or [r"D:\wbagent"]
+    roots = cfg.get("write_roots") or [config.REPO_ROOT]
     inside = _in_roots(path, roots)
     detail = "%s文件: %s（%d 字符）%s" % (
         "追加" if append else "写入", path, len(str(content)),

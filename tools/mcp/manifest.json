@@ -5,12 +5,11 @@
     "filesystem": {
       "package": "@modelcontextprotocol/server-filesystem",
       "version": "2.4.3",
-      "command": "D:\\桌面（D盘）\\node.exe",
+      "command": "node",
       "args": [
         "${CORE_HOME}\\tools\\mcp\\filesystem\\node_modules\\@modelcontextprotocol\\server-filesystem\\dist\\index.js",
         "--confine-roots",
-        "${CORE_HOME}\\Core",
-        "D:\\桌面（D盘：）"
+        "${CORE_HOME}\\Core"
       ],
       "files": [
         {

@@ -75,6 +75,6 @@ search work with other providers.
 ## License
 
 Non-commercial open source: no commercial promotion, no charges.
-Project code under CC BY-NC 4.0 (see `LICENSE`, pending author's final
-confirmation). Third-party components and model sources/licenses are
+Project code under CC BY-NC 4.0 (see `LICENSE`, finalized by the author).
+Third-party components and model sources/licenses are
 listed in `ATTRIBUTION.md`.
