@@ -1,0 +1,454 @@
+# -*- coding: utf-8 -*-
+"""Core v2 本地服务桥（第一阶段）。
+
+Tauri/React 界面与现有 Python 逻辑之间的唯一通道：
+- 只绑定 127.0.0.1、随机端口；每次启动生成令牌，请求必须带
+  X-Core-Token 头（Tauri 壳经环境变量注入并转交前端）。
+- 只用标准库 http.server，不新增依赖；模型/MCP/记忆/语音/权限
+  全部复用现有模块，本文件只做桥接，不重写业务逻辑。
+- 聊天与语音问答是异步 job；状态、审批请求、语音状态经
+  GET /events?since=N 轮询（审批在工作线程阻塞等待用户决定，
+  超时自动拒绝，绝不默认放行）。
+- 配置对外只暴露脱敏视图：api_key 永不回传，只报 has_key。
+
+启动：python service.py [--port 0]
+就绪后向 stdout 打印一行：CORE_SERVICE_READY {"port": N}
+令牌从环境变量 CORE_SERVICE_TOKEN 读取；未设置时自动生成并
+随就绪行一并打印（仅供本机开发，Tauri 壳会预先注入）。
+"""
+import argparse
+import json
+import os
+import secrets
+import sys
+import threading
+import time
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse, parse_qs
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+
+import apiswitch   # noqa: E402
+import budget      # noqa: E402
+import candidates  # noqa: E402
+import config      # noqa: E402
+import privacy     # noqa: E402
+import session     # noqa: E402
+
+APPROVAL_TIMEOUT = 300          # 秒；超时自动拒绝
+MAX_BODY = 64 * 1024            # 请求体硬上限
+MAX_TEXT = 8000                 # 单条聊天输入上限（与工具参数上限一致）
+EVENT_KEEP = 500                # 事件环保留条数
+
+# 设置页可改字段白名单：类型与取值域写死，前端传什么都不越界。
+SETTING_RULES = {
+    "language": ("zh", "en"),
+    "permission_mode": ("full", "approve", "chat"),
+    "think_level": ("off", "low", "medium", "high"),
+    "activity_collection_enabled": (True, False),
+}
+
+
+class CoreService:
+    """桥接核心：持有 cfg/Brain/语音引擎，处理全部 API 语义。
+
+    brain_factory / voice_factory 可注入，测试用假实现，
+    不碰真实模型、麦克风与配置。
+    """
+
+    def __init__(self, cfg=None, brain_factory=None, voice_factory=None,
+                 save_cfg=None):
+        self._lock = threading.Lock()
+        self.cfg = cfg if cfg is not None else config.load()
+        self._save_cfg = save_cfg or config.save
+        self._brain_factory = brain_factory or self._default_brain
+        self._voice_factory = voice_factory or self._default_voice
+        self._brain = None
+        self._voice = None
+        self.voice_state = "off"        # off|listening|thinking|speaking
+        self._jobs = {}                 # id -> {status, answer, error}
+        self._events = []               # [{seq, type, ...}]
+        self._event_seq = 0
+        self._approvals = {}            # id -> {title, detail, event, ok}
+
+    # ------------------------------------------------------------ 基础
+    def _default_brain(self, cfg, approve_fn):
+        # agent.py 顶层加载 Windows API，只能在 Windows 上导入；
+        # 延迟到真正聊天时，设置/候选等接口在任何平台可用。
+        from agent import Brain
+        return Brain(cfg, approve_fn=approve_fn)
+
+    def _default_voice(self, on_utterance, on_state, on_error):
+        from voicemode import VoiceEngine
+        return VoiceEngine(on_utterance, on_state=on_state,
+                           on_error=on_error)
+
+    def emit(self, type_, **fields):
+        with self._lock:
+            self._event_seq += 1
+            ev = {"seq": self._event_seq, "type": type_,
+                  "ts": time.time()}
+            ev.update(fields)
+            self._events.append(ev)
+            del self._events[:-EVENT_KEEP]
+            return ev
+
+    def events_since(self, since):
+        with self._lock:
+            return [e for e in self._events if e["seq"] > since], \
+                self._event_seq
+
+    def _get_brain(self):
+        if self._brain is None:
+            self._brain = self._brain_factory(self.cfg, self._approve)
+        return self._brain
+
+    def _reload_cfg(self):
+        """配置变更后重建 Brain，使新模型/权限/语言即时生效。"""
+        self._brain = None
+
+    # ------------------------------------------------------------ 审批
+    def _approve(self, title, detail):
+        """工具层审批回调：在工作线程阻塞，决定经 /approve 回传。"""
+        aid = uuid.uuid4().hex[:12]
+        gate = threading.Event()
+        with self._lock:
+            self._approvals[aid] = {"title": str(title)[:200],
+                                    "detail": str(detail)[:2000],
+                                    "event": gate, "ok": False}
+        self.emit("approval", id=aid, title=str(title)[:200],
+                  detail=str(detail)[:2000])
+        gate.wait(APPROVAL_TIMEOUT)
+        with self._lock:
+            rec = self._approvals.pop(aid, None)
+        ok = bool(rec and rec["ok"])
+        self.emit("approval_done", id=aid, approved=ok)
+        return ok
+
+    def decide_approval(self, aid, approved):
+        with self._lock:
+            rec = self._approvals.get(aid)
+            if rec is None:
+                return False
+            rec["ok"] = bool(approved)
+            rec["event"].set()
+        return True
+
+    # ------------------------------------------------------------ 状态
+    def public_state(self):
+        cfg = self.cfg
+        label, model = apiswitch.current_label(cfg)
+        try:
+            budget_snap = budget.snapshot(cfg)
+        except Exception:
+            budget_snap = {}
+        return {
+            "provider_label": label,
+            "provider": cfg.get("provider", ""),
+            "model": model,
+            "has_key": bool(cfg.get("api_key")),
+            "ready": config.is_ready(cfg),
+            "language": cfg.get("language", "zh"),
+            "permission_mode": cfg.get("permission_mode", "approve"),
+            "think_level": cfg.get("think_level", "off"),
+            "activity_collection_enabled":
+                privacy.collection_enabled(cfg),
+            "candidates": len(candidates.list_all()),
+            "voice_state": self.voice_state,
+            "hotkey": cfg.get("hotkey", "Ctrl+Alt+Space"),
+            "voice_hotkey": cfg.get("voice_hotkey", "Ctrl+Alt+V"),
+            "budget": budget_snap,
+            "retention_text": privacy.RETENTION_TEXT,
+        }
+
+    def history(self):
+        try:
+            return session.current_messages()
+        except Exception:
+            return []
+
+    # ------------------------------------------------------------ 聊天
+    def start_chat(self, text, voice_mode=False):
+        text = str(text or "").strip()[:MAX_TEXT]
+        if not text:
+            raise ValueError("empty text")
+        job_id = uuid.uuid4().hex[:12]
+        with self._lock:
+            self._jobs[job_id] = {"status": "running", "answer": "",
+                                  "error": ""}
+        t = threading.Thread(target=self._run_chat,
+                             args=(job_id, text, voice_mode),
+                             daemon=True)
+        t.start()
+        return job_id
+
+    def _run_chat(self, job_id, text, voice_mode):
+        def on_status(s):
+            self.emit("status", job=job_id, text=str(s)[:300])
+        try:
+            brain = self._get_brain()
+            answer = brain.ask(text, on_status=on_status,
+                               voice_mode=voice_mode)
+            with self._lock:
+                self._jobs[job_id].update(status="done",
+                                          answer=answer or "")
+            self.emit("chat_done", job=job_id)
+            return answer or ""
+        except Exception as e:  # 模型/网络错误转人话，不抛原始堆栈给前端
+            msg = str(e)[:500] or "模型调用失败"
+            with self._lock:
+                self._jobs[job_id].update(status="error", error=msg)
+            self.emit("chat_error", job=job_id, error=msg)
+            return ""
+
+    def job(self, job_id):
+        with self._lock:
+            rec = self._jobs.get(job_id)
+            return dict(rec) if rec else None
+
+    # ------------------------------------------------------------ 设置
+    def update_settings(self, patch):
+        if not isinstance(patch, dict):
+            raise ValueError("settings must be an object")
+        changed = {}
+        for key, allowed in SETTING_RULES.items():
+            if key in patch:
+                if patch[key] not in allowed:
+                    raise ValueError("invalid value for %s" % key)
+                changed[key] = patch[key]
+        if "model" in patch:
+            model = str(patch["model"] or "").strip()[:200]
+            if model:
+                changed["model"] = model
+        if not changed:
+            return self.public_state()
+        self.cfg.update(changed)
+        self._save_cfg(self.cfg)
+        if "activity_collection_enabled" in changed:
+            privacy.set_collection_enabled(
+                changed["activity_collection_enabled"])
+        self._reload_cfg()
+        self.emit("settings", changed=sorted(changed))
+        return self.public_state()
+
+    def switch_api_key(self, key, provider_id=None):
+        """粘贴 key 换服务商：识别→验证→才保存，失败不动配置。"""
+        key = str(key or "").strip()
+        if not key:
+            raise ValueError("empty key")
+        detected, options = apiswitch.detect(key)
+        pid = provider_id or detected
+        if not pid:
+            return {"ok": False, "need_provider": True,
+                    "options": options}
+        if pid not in apiswitch.PROVIDERS:
+            raise ValueError("unknown provider")
+        ok, model, err = apiswitch.verify(pid, key)
+        if not ok:
+            return {"ok": False, "error": err}
+        apiswitch.apply(pid, key, model)
+        self.cfg = config.load()
+        self._reload_cfg()
+        self.emit("settings", changed=["api_key"])
+        return {"ok": True, "state": self.public_state()}
+
+    # ------------------------------------------------------------ 语音
+    def voice_start(self):
+        if self._voice is not None and self.voice_state != "off":
+            return self.public_state()
+        engine = self._voice_factory(self._on_utterance,
+                                     self._on_voice_state,
+                                     self._on_voice_error)
+        self._voice = engine
+        engine.start()
+        return self.public_state()
+
+    def voice_stop(self):
+        if self._voice is not None:
+            try:
+                self._voice.stop()
+            except Exception:
+                pass
+            self._voice = None
+        self._on_voice_state("off")
+        return self.public_state()
+
+    def _on_voice_state(self, state):
+        self.voice_state = state
+        self.emit("voice_state", state=state)
+
+    def _on_voice_error(self, msg):
+        self.emit("voice_error", error=str(msg)[:300])
+
+    def _on_utterance(self, text):
+        """一句话转写完成：走语音模式问答，答案回读。"""
+        text = str(text or "").strip()
+        if not text:
+            return
+        self.emit("voice_utterance", text=text[:500])
+
+        def work():
+            job_id = uuid.uuid4().hex[:12]
+            with self._lock:
+                self._jobs[job_id] = {"status": "running", "answer": "",
+                                      "error": ""}
+            answer = self._run_chat(job_id, text, voice_mode=True)
+            if answer and self._voice is not None:
+                try:
+                    self._voice.speak(answer)
+                except Exception as e:
+                    self._on_voice_error(str(e))
+        threading.Thread(target=work, daemon=True).start()
+
+    # ------------------------------------------------------------ 候选/隐私
+    def list_candidates(self):
+        return candidates.list_all()
+
+    def decide_candidate(self, cid, confirm):
+        if confirm:
+            ok, msg = candidates.confirm(cid)
+        else:
+            ok, msg = candidates.discard(cid)
+        return {"ok": ok, "message": msg,
+                "candidates": len(candidates.list_all())}
+
+    def delete_activity(self):
+        removed = privacy.delete_recent_activity()
+        return {"ok": True, "removed": len(removed)}
+
+
+def make_handler(service, token):
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *args):   # 不刷日志，不记录请求内容
+            pass
+
+        def _send(self, code, obj):
+            body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            # 前端在 Tauri webview（tauri://localhost）跨源调用本机服务
+            self.send_header("Access-Control-Allow-Origin",
+                             "http://tauri.localhost")
+            self.send_header("Access-Control-Allow-Headers",
+                             "Content-Type, X-Core-Token")
+            self.send_header("Access-Control-Allow-Methods",
+                             "GET, POST, OPTIONS")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_OPTIONS(self):
+            self._send(204, {})
+
+        def _authorized(self):
+            given = self.headers.get("X-Core-Token", "")
+            return secrets.compare_digest(given, token)
+
+        def _body(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            if length > MAX_BODY:
+                raise ValueError("body too large")
+            raw = self.rfile.read(length) if length else b"{}"
+            return json.loads(raw.decode("utf-8") or "{}")
+
+        def do_GET(self):
+            if not self._authorized():
+                return self._send(401, {"error": "unauthorized"})
+            parsed = urlparse(self.path)
+            qs = parse_qs(parsed.query)
+            try:
+                if parsed.path == "/health":
+                    return self._send(200, {"ok": True})
+                if parsed.path == "/state":
+                    return self._send(200, service.public_state())
+                if parsed.path == "/history":
+                    return self._send(200,
+                                      {"messages": service.history()})
+                if parsed.path == "/events":
+                    since = int((qs.get("since") or ["0"])[0])
+                    events, seq = service.events_since(since)
+                    return self._send(200, {"events": events, "seq": seq})
+                if parsed.path == "/job":
+                    rec = service.job((qs.get("id") or [""])[0])
+                    if rec is None:
+                        return self._send(404, {"error": "no such job"})
+                    return self._send(200, rec)
+                if parsed.path == "/candidates":
+                    return self._send(
+                        200, {"candidates": service.list_candidates()})
+                return self._send(404, {"error": "not found"})
+            except Exception as e:
+                return self._send(500, {"error": str(e)[:300]})
+
+        def do_POST(self):
+            if not self._authorized():
+                return self._send(401, {"error": "unauthorized"})
+            path = urlparse(self.path).path
+            try:
+                body = self._body()
+                if path == "/chat":
+                    job_id = service.start_chat(body.get("text", ""))
+                    return self._send(200, {"job": job_id})
+                if path == "/approve":
+                    ok = service.decide_approval(
+                        str(body.get("id", "")),
+                        bool(body.get("approved")))
+                    return self._send(200 if ok else 404, {"ok": ok})
+                if path == "/settings":
+                    return self._send(200,
+                                      service.update_settings(body))
+                if path == "/api-key":
+                    return self._send(200, service.switch_api_key(
+                        body.get("key", ""), body.get("provider")))
+                if path == "/candidates/decide":
+                    return self._send(200, service.decide_candidate(
+                        str(body.get("id", "")),
+                        bool(body.get("confirm"))))
+                if path == "/activity/delete":
+                    return self._send(200, service.delete_activity())
+                if path == "/voice/start":
+                    return self._send(200, service.voice_start())
+                if path == "/voice/stop":
+                    return self._send(200, service.voice_stop())
+                return self._send(404, {"error": "not found"})
+            except ValueError as e:
+                return self._send(400, {"error": str(e)[:300]})
+            except Exception as e:
+                return self._send(500, {"error": str(e)[:300]})
+
+    return Handler
+
+
+def serve(port=0, token=None, service=None):
+    token = token or os.environ.get("CORE_SERVICE_TOKEN") \
+        or secrets.token_urlsafe(32)
+    service = service or CoreService()
+    httpd = ThreadingHTTPServer(("127.0.0.1", port),
+                                make_handler(service, token))
+    return httpd, token
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--port", type=int, default=0)
+    args = ap.parse_args()
+    httpd, token = serve(port=args.port)
+    ready = {"port": httpd.server_address[1]}
+    if not os.environ.get("CORE_SERVICE_TOKEN"):
+        ready["token"] = token     # 仅本机开发自启时打印
+    print("CORE_SERVICE_READY " + json.dumps(ready), flush=True)
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        httpd.server_close()
+
+
+if __name__ == "__main__":
+    main()
