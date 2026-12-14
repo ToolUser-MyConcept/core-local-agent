@@ -1,0 +1,124 @@
+// 本地服务桥客户端：Tauri 壳拉起 Python 服务并经 service_info
+// 命令转交 {port, token}；浏览器单独调试时用 ?port=&token= 参数。
+import { invoke } from "@tauri-apps/api/core";
+
+export interface CoreState {
+  provider_label: string;
+  provider: string;
+  model: string;
+  has_key: boolean;
+  ready: boolean;
+  language: "zh" | "en";
+  permission_mode: "full" | "approve" | "chat";
+  think_level: "off" | "low" | "medium" | "high";
+  activity_collection_enabled: boolean;
+  candidates: number;
+  voice_state: string;
+  hotkey: string;
+  voice_hotkey: string;
+  budget: Record<string, unknown>;
+  retention_text: string;
+}
+
+export interface CoreEvent {
+  seq: number;
+  type: string;
+  [k: string]: unknown;
+}
+
+export interface Candidate {
+  id: string;
+  ts: string;
+  target: string;
+  text: string;
+  source: string;
+  evidence: string;
+}
+
+let base = "";
+let token = "";
+
+export async function initApi(): Promise<void> {
+  const params = new URLSearchParams(location.search);
+  if (params.get("port")) {
+    base = `http://127.0.0.1:${params.get("port")}`;
+    token = params.get("token") ?? "";
+    return;
+  }
+  const info = await invoke<{ port: number; token: string }>("service_info");
+  base = `http://127.0.0.1:${info.port}`;
+  token = info.token;
+}
+
+async function call<T>(method: string, path: string, body?: unknown): Promise<T> {
+  const resp = await fetch(base + path, {
+    method,
+    headers: { "Content-Type": "application/json", "X-Core-Token": token },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const data = (await resp.json().catch(() => ({}))) as T & { error?: string };
+  if (!resp.ok) throw new Error(data.error ?? `HTTP ${resp.status}`);
+  return data;
+}
+
+export const api = {
+  state: () => call<CoreState>("GET", "/state"),
+  history: () =>
+    call<{ messages: { role: string; content: string }[] }>("GET", "/history"),
+  events: (since: number) =>
+    call<{ events: CoreEvent[]; seq: number }>("GET", `/events?since=${since}`),
+  chat: (text: string) => call<{ job: string }>("POST", "/chat", { text }),
+  job: (id: string) =>
+    call<{ status: string; answer: string; error: string }>(
+      "GET",
+      `/job?id=${encodeURIComponent(id)}`,
+    ),
+  approve: (id: string, approved: boolean) =>
+    call<{ ok: boolean }>("POST", "/approve", { id, approved }),
+  settings: (patch: Record<string, unknown>) =>
+    call<CoreState>("POST", "/settings", patch),
+  apiKey: (key: string, provider?: string) =>
+    call<{
+      ok: boolean;
+      error?: string;
+      need_provider?: boolean;
+      options?: string[];
+      state?: CoreState;
+    }>("POST", "/api-key", { key, provider }),
+  candidates: () => call<{ candidates: Candidate[] }>("GET", "/candidates"),
+  decideCandidate: (id: string, confirm: boolean) =>
+    call<{ ok: boolean; message: string; candidates: number }>(
+      "POST",
+      "/candidates/decide",
+      { id, confirm },
+    ),
+  deleteActivity: () =>
+    call<{ ok: boolean; removed: number }>("POST", "/activity/delete", {}),
+  voiceStart: () => call<CoreState>("POST", "/voice/start", {}),
+  voiceStop: () => call<CoreState>("POST", "/voice/stop", {}),
+};
+
+/** Tauri 窗口控制（浏览器调试时静默跳过）。 */
+export async function showWindow(label: string): Promise<void> {
+  try {
+    await invoke("show_window", { label });
+  } catch {
+    location.hash = label === "main" ? "#/" : `#/${label}`;
+  }
+}
+
+export async function hideSelf(): Promise<void> {
+  try {
+    await invoke("hide_self");
+  } catch {
+    /* 浏览器调试无窗口可收 */
+  }
+}
+
+export async function quitApp(): Promise<void> {
+  try {
+    await invoke("quit_app");
+  } catch {
+    /* 浏览器调试无进程可退 */
+  }
+}

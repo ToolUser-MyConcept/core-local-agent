@@ -32,3 +32,8 @@ __pycache__/
 *.pyc
 *.tmp
 ship_tmp/
+
+# v2 前端构建产物
+frontend/node_modules/
+frontend/dist/
+frontend/public/orb/

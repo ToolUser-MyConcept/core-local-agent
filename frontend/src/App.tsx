@@ -1,0 +1,514 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  api,
+  hideSelf,
+  initApi,
+  quitApp,
+  showWindow,
+  type Candidate,
+  type CoreEvent,
+  type CoreState,
+} from "./api";
+import { t, type Lang } from "./i18n";
+
+/* 能量球动效页（原 computer_soul_voice_ui.html）以 iframe 嵌入，
+   经 window.ComputerSoulAgent.setState 驱动状态；纯黑模式供语音窗。 */
+function Orb({ state, black }: { state: string; black?: boolean }) {
+  const ref = useRef<HTMLIFrameElement>(null);
+  const apply = useCallback(() => {
+    const w = ref.current?.contentWindow as
+      | (Window & {
+          ComputerSoulAgent?: {
+            setState(s: string): void;
+            setTransparentMode(b: boolean): void;
+          };
+        })
+      | undefined;
+    w?.ComputerSoulAgent?.setTransparentMode(Boolean(black));
+    w?.ComputerSoulAgent?.setState(state);
+  }, [state, black]);
+  useEffect(apply, [apply]);
+  return (
+    <iframe
+      ref={ref}
+      className="orb"
+      src="orb/index.html"
+      title="orb"
+      onLoad={apply}
+    />
+  );
+}
+
+interface Msg {
+  role: "user" | "assistant" | "system";
+  text: string;
+}
+
+interface Approval {
+  id: string;
+  title: string;
+  detail: string;
+}
+
+/** 事件轮询：状态、审批、语音状态统一从 Python 服务拉取。 */
+function useEvents(onEvent: (e: CoreEvent) => void, enabled: boolean) {
+  const seq = useRef(0);
+  const handler = useRef(onEvent);
+  handler.current = onEvent;
+  useEffect(() => {
+    if (!enabled) return;
+    let alive = true;
+    const tick = async () => {
+      try {
+        const r = await api.events(seq.current);
+        seq.current = r.seq;
+        r.events.forEach((e) => handler.current(e));
+      } catch {
+        /* 服务暂不可达，下一轮再试 */
+      }
+    };
+    const timer = setInterval(() => alive && tick(), 600);
+    tick();
+    return () => {
+      alive = false;
+      clearInterval(timer);
+    };
+  }, [enabled]);
+}
+
+function useCoreState() {
+  const [state, setState] = useState<CoreState | null>(null);
+  const [down, setDown] = useState(false);
+  const refresh = useCallback(async () => {
+    try {
+      setState(await api.state());
+      setDown(false);
+    } catch {
+      setDown(true);
+    }
+  }, []);
+  useEffect(() => {
+    let alive = true;
+    initApi()
+      .then(() => {
+        if (alive) refresh();
+      })
+      .catch(() => alive && setDown(true));
+    return () => {
+      alive = false;
+    };
+  }, [refresh]);
+  return { state, setState, down, refresh };
+}
+
+/* ---------------------------------------------------------------- 面板 */
+function Panel() {
+  const { state, down, refresh } = useCoreState();
+  const lang: Lang = state?.language ?? "zh";
+  const [msgs, setMsgs] = useState<Msg[]>([]);
+  const [input, setInput] = useState("");
+  const [status, setStatus] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [approval, setApproval] = useState<Approval | null>(null);
+  const [orbState, setOrbState] = useState("idle");
+  const scrollRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!state) return;
+    api
+      .history()
+      .then((h) =>
+        setMsgs(
+          h.messages.map((m) => ({
+            role: m.role === "user" ? "user" : "assistant",
+            text: m.content,
+          })),
+        ),
+      )
+      .catch(() => {});
+    // 只在首次拿到状态时载入历史
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [state !== null]);
+
+  useEffect(() => {
+    scrollRef.current?.scrollTo({ top: 1e9 });
+  }, [msgs, status]);
+
+  useEvents((e) => {
+    if (e.type === "status") setStatus(String(e.text ?? ""));
+    if (e.type === "approval")
+      setApproval({
+        id: String(e.id),
+        title: String(e.title ?? ""),
+        detail: String(e.detail ?? ""),
+      });
+    if (e.type === "approval_done") setApproval(null);
+    if (e.type === "voice_state") setOrbState(String(e.state ?? "idle"));
+    if (e.type === "settings") refresh();
+  }, state !== null);
+
+  const send = async () => {
+    const text = input.trim();
+    if (!text || busy) return;
+    setInput("");
+    setMsgs((m) => [...m, { role: "user", text }]);
+    setBusy(true);
+    setOrbState("thinking");
+    setStatus(t("thinking", lang));
+    try {
+      const { job } = await api.chat(text);
+      for (;;) {
+        const rec = await api.job(job);
+        if (rec.status === "done") {
+          setMsgs((m) => [...m, { role: "assistant", text: rec.answer }]);
+          break;
+        }
+        if (rec.status === "error") {
+          setMsgs((m) => [...m, { role: "system", text: rec.error }]);
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 500));
+      }
+    } catch (err) {
+      setMsgs((m) => [
+        ...m,
+        { role: "system", text: err instanceof Error ? err.message : String(err) },
+      ]);
+    } finally {
+      setBusy(false);
+      setStatus("");
+      setOrbState("idle");
+    }
+  };
+
+  const decide = async (approved: boolean) => {
+    if (!approval) return;
+    const id = approval.id;
+    setApproval(null);
+    await api.approve(id, approved).catch(() => {});
+  };
+
+  const enterVoice = async () => {
+    await showWindow("voice");
+    await api.voiceStart().catch(() => {});
+  };
+
+  return (
+    <div className="panel">
+      <header className="topbar" data-tauri-drag-region>
+        <span className="title">{t("app_name", lang)}</span>
+        <span className="topbar-actions">
+          <button onClick={enterVoice} title={t("voice", lang)}>◉</button>
+          <button onClick={() => showWindow("settings")} title={t("settings", lang)}>⚙</button>
+          <button onClick={hideSelf} title="Esc">×</button>
+        </span>
+      </header>
+      <div className="orb-wrap">
+        <Orb state={orbState} />
+      </div>
+      <div className="messages" ref={scrollRef}>
+        {down && <div className="msg system">{t("service_down", lang)}</div>}
+        {state && !state.has_key && (
+          <div className="msg system">{t("no_key_note", lang)}</div>
+        )}
+        {msgs.map((m, i) => (
+          <div key={i} className={`msg ${m.role}`}>
+            {m.text}
+          </div>
+        ))}
+        {status && <div className="status">{status}</div>}
+      </div>
+      <footer className="composer">
+        <textarea
+          value={input}
+          rows={2}
+          placeholder={t("input_hint", lang)}
+          onChange={(e) => setInput(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && !e.shiftKey) {
+              e.preventDefault();
+              send();
+            } else if (e.key === "Escape") {
+              hideSelf();
+            } else if (e.key === " " && input === "") {
+              e.preventDefault();
+              enterVoice();
+            }
+          }}
+        />
+        <button className="send" onClick={send} disabled={busy}>
+          {t("send", lang)}
+        </button>
+      </footer>
+      {approval && (
+        <div className="approval-mask">
+          <div className="approval">
+            <h3>{t("approve_title", lang)}</h3>
+            <p className="approval-title">{approval.title}</p>
+            <pre>{approval.detail}</pre>
+            <div className="approval-actions">
+              <button onClick={() => decide(false)}>{t("approve_no", lang)}</button>
+              <button className="primary" onClick={() => decide(true)}>
+                {t("approve_yes", lang)}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ---------------------------------------------------------------- 设置 */
+function Settings() {
+  const { state, setState, down, refresh } = useCoreState();
+  const lang: Lang = state?.language ?? "zh";
+  const [keyInput, setKeyInput] = useState("");
+  const [provider, setProvider] = useState("");
+  const [providerOptions, setProviderOptions] = useState<string[]>([]);
+  const [keyMsg, setKeyMsg] = useState("");
+  const [verifying, setVerifying] = useState(false);
+  const [cands, setCands] = useState<Candidate[]>([]);
+  const [modelInput, setModelInput] = useState("");
+
+  const loadCands = useCallback(() => {
+    api.candidates().then((r) => setCands(r.candidates)).catch(() => {});
+  }, []);
+  useEffect(() => {
+    if (state) {
+      loadCands();
+      setModelInput(state.model);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [state !== null]);
+
+  useEvents((e) => {
+    if (e.type === "settings") refresh();
+  }, state !== null);
+
+  if (down) return <div className="settings"><p>{t("service_down", lang)}</p></div>;
+  if (!state) return <div className="settings"><p>…</p></div>;
+
+  const patch = async (p: Record<string, unknown>) => {
+    setState(await api.settings(p));
+  };
+
+  const switchKey = async () => {
+    if (!keyInput.trim() || verifying) return;
+    setVerifying(true);
+    setKeyMsg("");
+    try {
+      const r = await api.apiKey(keyInput.trim(), provider || undefined);
+      if (r.ok && r.state) {
+        setState(r.state);
+        setKeyInput("");
+        setProviderOptions([]);
+        setKeyMsg("✓");
+      } else if (r.need_provider) {
+        setProviderOptions(r.options ?? []);
+        setKeyMsg(t("need_provider", lang));
+      } else {
+        setKeyMsg(r.error ?? "✗");
+      }
+    } catch (err) {
+      setKeyMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setVerifying(false);
+    }
+  };
+
+  const decideCand = async (id: string, confirm: boolean) => {
+    await api.decideCandidate(id, confirm).catch(() => {});
+    loadCands();
+    refresh();
+  };
+
+  return (
+    <div className="settings">
+      <header className="settings-head" data-tauri-drag-region>
+        <div>
+          <h1>{t("settings_title", lang)}</h1>
+          <p>{t("settings_sub", lang)}</p>
+        </div>
+        <button onClick={hideSelf}>×</button>
+      </header>
+
+      <section className="card">
+        <h2>{t("language", lang)}</h2>
+        <p className="note">{t("language_note", lang)}</p>
+        <div className="seg">
+          {(["zh", "en"] as Lang[]).map((l) => (
+            <button
+              key={l}
+              className={lang === l ? "on" : ""}
+              onClick={() => patch({ language: l })}
+            >
+              {l === "zh" ? "中文" : "English"}
+            </button>
+          ))}
+        </div>
+      </section>
+
+      <section className="card">
+        <h2>{t("model", lang)}</h2>
+        <p className="note">
+          {t("api_key_current", lang)}：{state.provider_label} · {state.model}
+          {state.has_key ? "" : `（${t("api_key_none", lang)}）`}
+        </p>
+        <div className="row">
+          <input
+            value={modelInput}
+            onChange={(e) => setModelInput(e.target.value)}
+            aria-label={t("model", lang)}
+          />
+          <button onClick={() => patch({ model: modelInput })}>
+            {t("confirm", lang)}
+          </button>
+        </div>
+        <p className="note">{t("model_note", lang)}</p>
+        <h2>{t("think", lang)}</h2>
+        <div className="seg">
+          {(["off", "low", "medium", "high"] as const).map((lv) => (
+            <button
+              key={lv}
+              className={state.think_level === lv ? "on" : ""}
+              onClick={() => patch({ think_level: lv })}
+            >
+              {lv}
+            </button>
+          ))}
+        </div>
+      </section>
+
+      <section className="card">
+        <h2>{t("permission", lang)}</h2>
+        <div className="seg">
+          {(["full", "approve", "chat"] as const).map((mode) => (
+            <button
+              key={mode}
+              className={state.permission_mode === mode ? "on" : ""}
+              onClick={() => patch({ permission_mode: mode })}
+            >
+              {t(`perm_${mode}`, lang)}
+            </button>
+          ))}
+        </div>
+        <p className="note">{t(`perm_${state.permission_mode}_desc`, lang)}</p>
+      </section>
+
+      <section className="card">
+        <h2>{t("api_key", lang)}</h2>
+        <p className="note">{t("api_key_note", lang)}</p>
+        <div className="row">
+          <input
+            type="password"
+            value={keyInput}
+            placeholder={t("api_key_hint", lang)}
+            onChange={(e) => setKeyInput(e.target.value)}
+          />
+          <select value={provider} onChange={(e) => setProvider(e.target.value)}>
+            <option value="">{t("auto_detect", lang)}</option>
+            {providerOptions.map((p) => (
+              <option key={p} value={p}>
+                {p}
+              </option>
+            ))}
+          </select>
+          <button className="primary" onClick={switchKey} disabled={verifying}>
+            {verifying ? t("verifying", lang) : t("confirm_switch", lang)}
+          </button>
+        </div>
+        {keyMsg && <p className="note">{keyMsg}</p>}
+      </section>
+
+      <section className="card">
+        <h2>
+          {t("candidates", lang)}（{cands.length}）
+        </h2>
+        <p className="note">{t("candidates_note", lang)}</p>
+        {cands.length === 0 && <p className="note">{t("candidates_empty", lang)}</p>}
+        {cands.map((c) => (
+          <div key={c.id} className="cand">
+            <p>{c.text}</p>
+            <p className="note">
+              {c.ts} · {c.source} → {c.target}
+            </p>
+            <div className="row">
+              <button onClick={() => decideCand(c.id, false)}>
+                {t("discard", lang)}
+              </button>
+              <button className="primary" onClick={() => decideCand(c.id, true)}>
+                {t("confirm", lang)}
+              </button>
+            </div>
+          </div>
+        ))}
+      </section>
+
+      <section className="card">
+        <h2>{t("privacy", lang)}</h2>
+        <label className="switch-row">
+          <span>{t("record_activity", lang)}</span>
+          <input
+            type="checkbox"
+            checked={state.activity_collection_enabled}
+            onChange={(e) =>
+              patch({ activity_collection_enabled: e.target.checked })
+            }
+          />
+        </label>
+        <p className="note">{state.retention_text}</p>
+        <button
+          onClick={async () => {
+            const r = await api.deleteActivity();
+            setKeyMsg(t("deleted", lang).replace("%d", String(r.removed)));
+          }}
+        >
+          {t("delete_activity", lang)}
+        </button>
+      </section>
+
+      <button className="quit" onClick={quitApp}>
+        {t("quit", lang)}
+      </button>
+    </div>
+  );
+}
+
+/* ---------------------------------------------------------- 语音圆形窗
+   纯黑圆、无文字、隐形 X（鼠标靠近才显示）；退出：点 X 或
+   Ctrl+Alt+V / Ctrl+Alt+空格（全局快捷键由 Tauri 壳注册）。 */
+function VoiceWindow() {
+  const { state } = useCoreState();
+  const [orbState, setOrbState] = useState("listening");
+  useEvents((e) => {
+    if (e.type === "voice_state") setOrbState(String(e.state ?? "idle"));
+  }, state !== null);
+
+  const exit = async () => {
+    await api.voiceStop().catch(() => {});
+    await hideSelf();
+    await showWindow("main");
+  };
+
+  return (
+    <div className="voice-circle" data-tauri-drag-region>
+      <Orb state={orbState === "off" ? "idle" : orbState} black />
+      <button className="voice-x" onClick={exit} aria-label="exit">
+        ×
+      </button>
+    </div>
+  );
+}
+
+export default function App() {
+  const [route, setRoute] = useState(location.hash);
+  useEffect(() => {
+    const onHash = () => setRoute(location.hash);
+    addEventListener("hashchange", onHash);
+    return () => removeEventListener("hashchange", onHash);
+  }, []);
+  if (route.startsWith("#/settings")) return <Settings />;
+  if (route.startsWith("#/voice")) return <VoiceWindow />;
+  return <Panel />;
+}
