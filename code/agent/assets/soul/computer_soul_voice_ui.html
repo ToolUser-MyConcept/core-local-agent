@@ -1,0 +1,890 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Computer Soul · Voice UI</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%; height: 100%; overflow: hidden;
+      background: #2A2A33 !important; background-color: #2A2A33 !important;
+      user-select: none;
+    }
+    #canvas-container {
+      position: fixed; inset: 0; width: 100vw; height: 100vh;
+      background: #2A2A33 !important; background-color: #2A2A33 !important;
+      pointer-events: auto;
+      cursor: grab;
+      touch-action: none;
+    }
+    #canvas-container canvas {
+      display: block; width: 100% !important; height: 100% !important;
+      background: #2A2A33 !important;
+    }
+  </style>
+  <script src="vendor/three.min.js"></script>
+</head>
+<body>
+  <div id="canvas-container"></div>
+  <script>
+    const THREE = window.THREE;
+    const STATE_CONFIGS = {
+      idle: {
+        coreColorA: new THREE.Color('#d8cfc0'), // 温润星辰银白
+        coreColorB: new THREE.Color('#f6d388'), // 香槟暖金星芒
+        rimColor:   new THREE.Color('#94a3b8'),
+        ringColor:  new THREE.Color('#cbd5e1'),
+        morphSpeed: 0.9,
+        morphAmp:   0.09,
+        ringSpeed:  0.28,
+        heartMorph: 0.0,
+        neuralAlpha: 0.08,
+        cubeScale:  0.45,
+        waveAlpha:  0.15
+      },
+      listening: {
+        coreColorA: new THREE.Color('#00f5d4'), // 生物荧光青翠
+        coreColorB: new THREE.Color('#0ea5e9'), // 深海碧蓝
+        rimColor:   new THREE.Color('#38bdf8'),
+        ringColor:  new THREE.Color('#2dd4bf'),
+        morphSpeed: 2.4,
+        morphAmp:   0.22,
+        ringSpeed:  0.85,
+        heartMorph: 0.65, // 呼应参考图左侧的有机亲和心形流体波纹
+        neuralAlpha: 0.15,
+        cubeScale:  0.25,
+        waveAlpha:  0.95
+      },
+      thinking: {
+        coreColorA: new THREE.Color('#a855f7'), // 电光幻紫
+        coreColorB: new THREE.Color('#3b82f6'), // 量子深蓝
+        rimColor:   new THREE.Color('#c084fc'),
+        ringColor:  new THREE.Color('#818cf8'),
+        morphSpeed: 4.2,
+        morphAmp:   0.18,
+        ringSpeed:  2.35, // 高速多轴陀螺仪旋转
+        heartMorph: 0.0,
+        neuralAlpha: 1.0,  // 激活内部闪电神经脉络与外部数据立方体
+        cubeScale:  1.15,
+        waveAlpha:  0.45
+      },
+      speaking: {
+        coreColorA: new THREE.Color('#38bdf8'), // 晴空天蓝
+        coreColorB: new THREE.Color('#fde047'), // 智慧晨曦金
+        rimColor:   new THREE.Color('#7dd3fc'),
+        ringColor:  new THREE.Color('#38bdf8'),
+        morphSpeed: 3.1,
+        morphAmp:   0.26,
+        ringSpeed:  1.25,
+        heartMorph: 0.2,
+        neuralAlpha: 0.35,
+        cubeScale:  0.65,
+        waveAlpha:  0.85
+      }
+    };
+
+    // 全局运行状态
+    let currentState = 'idle';
+    let targetConfig = STATE_CONFIGS.idle;
+    let currentParams = {
+      coreColorA: STATE_CONFIGS.idle.coreColorA.clone(),
+      coreColorB: STATE_CONFIGS.idle.coreColorB.clone(),
+      rimColor:   STATE_CONFIGS.idle.rimColor.clone(),
+      ringColor:  STATE_CONFIGS.idle.ringColor.clone(),
+      morphSpeed: STATE_CONFIGS.idle.morphSpeed,
+      morphAmp:   STATE_CONFIGS.idle.morphAmp,
+      ringSpeed:  STATE_CONFIGS.idle.ringSpeed,
+      heartMorph: STATE_CONFIGS.idle.heartMorph,
+      neuralAlpha: STATE_CONFIGS.idle.neuralAlpha,
+      cubeScale:  STATE_CONFIGS.idle.cubeScale,
+      waveAlpha:  STATE_CONFIGS.idle.waveAlpha
+    };
+
+    let externalAudioLevel = null;
+
+    // Three.js 核心对象
+    let scene, camera, renderer, soulRoot;
+    let coreMesh, coreUniforms;
+    let outerGlassMesh, outerGlassUniforms;
+    let gyroRings = [];
+    let dataCubes = [];
+    let neuralGroup, neuralLines = [];
+    let waveRibbons = [];
+    let particleSystem, particlePositions, particleVelocities;
+    let innerSparkSprite;
+
+    // 交互旋转惯性
+    let isDragging = false;
+    let prevPointer = { x: 0, y: 0 };
+    let targetRotation = { x: 0.08, y: 0 };
+    let dragVelocity = { x: 0, y: 0 };
+    let lastDragTime = 0;
+    let currentRotation = { x: 0.08, y: 0 };
+
+    /**
+     * 初始化 3D 场景与所有程序化高级材质
+     */
+    function initSoulScene() {
+      const container = document.getElementById('canvas-container');
+      scene = new THREE.Scene();
+
+      camera = new THREE.PerspectiveCamera(42, window.innerWidth / window.innerHeight, 0.1, 100);
+      updateCameraDistance();
+
+      renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, premultipliedAlpha: false, powerPreference: 'high-performance' });
+      renderer.setSize(window.innerWidth, window.innerHeight);
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+      renderer.setClearColor(0x2A2A33, 1);
+      renderer.toneMapping = THREE.ACESFilmicToneMapping;
+      renderer.toneMappingExposure = 1.25;
+      container.appendChild(renderer.domElement);
+
+      soulRoot = new THREE.Group();
+      scene.add(soulRoot);
+
+      // 1. 构建液态金属/等离子流体内核 (自定义 GLSL 着色器)
+      buildLiquidSoulCore();
+
+      // 2. 构建内部神经闪电脉络 (思考态核心视觉)
+      buildNeuralFilaments();
+
+      // 3. 构建中心星芒奇点 (待机态灵魂之眼)
+      buildInnerStarSpark();
+
+      // 4. 构建外层通透玻璃约束球壳 (Fresnel 边缘高光 + 极光折射)
+      buildOuterGlassShell();
+
+      // 5. 构建多层 3D 陀螺仪星环与精密 HUD 刻度环
+      buildGyroscopeRings();
+
+      // 6. 构建悬浮透明量子数据立方体 (对应设计稿思考态周围的透明方块)
+      buildFloatingDataCubes();
+
+      // 7. 构建贯穿左右的声波能量丝带 (对应设计稿横向能量波形)
+      buildHarmonicWaveRibbons();
+
+      // 8. 构建环绕灵魂的星尘微粒场
+      buildAmbientSoulParticles();
+
+      window.addEventListener('resize', onWindowResize);
+      setupDragInteraction(container);
+    }
+
+    /**
+     * 拖拽转动：按住拖动球体跟随，松手惯性衰减后回到自动律动
+     */
+    function setupDragInteraction(container) {
+      const el = renderer.domElement;
+      el.style.touchAction = 'none';
+      el.addEventListener('pointerdown', (e) => {
+        isDragging = true;
+        dragVelocity = { x: 0, y: 0 };
+        prevPointer = { x: e.clientX, y: e.clientY };
+        lastDragTime = performance.now();
+        container.style.cursor = 'grabbing';
+        try { el.setPointerCapture(e.pointerId); } catch (_) {}
+        e.preventDefault();
+      });
+      el.addEventListener('pointermove', (e) => {
+        if (!isDragging) return;
+        const dx = e.clientX - prevPointer.x;
+        const dy = e.clientY - prevPointer.y;
+        prevPointer = { x: e.clientX, y: e.clientY };
+        const now = performance.now();
+        const dt = Math.max(1, now - lastDragTime) / 1000;
+        lastDragTime = now;
+        targetRotation.y += dx * 0.008;
+        targetRotation.x += dy * 0.006;
+        targetRotation.x = Math.max(-1.1, Math.min(1.1, targetRotation.x));
+        // 速度按帧归一（60fps 基准），松手后做惯性
+        dragVelocity.y = (dx * 0.008) / (dt * 60);
+        dragVelocity.x = (dy * 0.006) / (dt * 60);
+      });
+      const endDrag = (e) => {
+        if (!isDragging) return;
+        isDragging = false;
+        container.style.cursor = 'grab';
+        try { el.releasePointerCapture(e.pointerId); } catch (_) {}
+      };
+      el.addEventListener('pointerup', endDrag);
+      el.addEventListener('pointercancel', endDrag);
+    }
+
+    function updateCameraDistance() {
+      // 自适应手机竖屏与桌面宽屏，确保完整居中展示
+      const aspect = window.innerWidth / window.innerHeight;
+      // ??????????????? 340/294 ???????????????
+      // ???+?????????????2026-12-14 ???????
+      const REF_ASPECT = 340 / 294;
+      camera.position.z = aspect >= REF_ASPECT ? 6.4
+        : 6.4 * REF_ASPECT / Math.max(aspect, 0.2);
+    }
+
+    /**
+     * 1. 液态灵魂内核 (3D Simplex Noise 流体置换 + 菲涅尔金属光泽)
+     */
+    function buildLiquidSoulCore() {
+      const geometry = new THREE.IcosahedronGeometry(1.08, 64);
+
+      coreUniforms = {
+        uTime:       { value: 0 },
+        uAudio:      { value: 0.2 },
+        uMorphAmp:   { value: 0.1 },
+        uHeartMorph: { value: 0.0 },
+        uColorA:     { value: currentParams.coreColorA.clone() },
+        uColorB:     { value: currentParams.coreColorB.clone() },
+        uRimColor:   { value: currentParams.rimColor.clone() }
+      };
+
+      const vertexShader = `
+        uniform float uTime;
+        uniform float uAudio;
+        uniform float uMorphAmp;
+        uniform float uHeartMorph;
+        varying vec3 vNormal;
+        varying vec3 vViewPosition;
+        varying float vNoise;
+
+        // 3D 伪随机噪声函数，驱动有机流体蠕动
+        vec3 mod289(vec3 x) { return x - floor(x * (1.0 / 289.0)) * 289.0; }
+        vec4 mod289(vec4 x) { return x - floor(x * (1.0 / 289.0)) * 289.0; }
+        vec4 permute(vec4 x) { return mod289(((x * 34.0) + 1.0) * x); }
+        vec4 taylorInvSqrt(vec4 r) { return 1.79284291400159 - 0.85373472095314 * r; }
+
+        float snoise(vec3 v) {
+          const vec2 C = vec2(1.0/6.0, 1.0/3.0);
+          const vec4 D = vec4(0.0, 0.5, 1.0, 2.0);
+          vec3 i  = floor(v + dot(v, C.yyy));
+          vec3 x0 = v - i + dot(i, C.xxx);
+          vec3 g = step(x0.yzx, x0.xyz);
+          vec3 l = 1.0 - g;
+          vec3 i1 = min(g.xyz, l.zxy);
+          vec3 i2 = max(g.xyz, l.zxy);
+          vec3 x1 = x0 - i1 + C.xxx;
+          vec3 x2 = x0 - i2 + C.yyy;
+          vec3 x3 = x0 - D.yyy;
+          i = mod289(i);
+          vec4 p = permute(permute(permute(
+                    i.z + vec4(0.0, i1.z, i2.z, 1.0))
+                  + i.y + vec4(0.0, i1.y, i2.y, 1.0))
+                  + i.x + vec4(0.0, i1.x, i2.x, 1.0));
+          float n_ = 0.142857142857;
+          vec3 ns = n_ * D.wyz - D.xzx;
+          vec4 j = p - 49.0 * floor(p * ns.z * ns.z);
+          vec4 x_ = floor(j * ns.z);
+          vec4 y_ = floor(j - 7.0 * x_);
+          vec4 x = x_ * ns.x + ns.yyyy;
+          vec4 y = y_ * ns.x + ns.yyyy;
+          vec4 h = 1.0 - abs(x) - abs(y);
+          vec4 b0 = vec4(x.xy, y.xy);
+          vec4 b1 = vec4(x.zw, y.zw);
+          vec4 s0 = floor(b0) * 2.0 + 1.0;
+          vec4 s1 = floor(b1) * 2.0 + 1.0;
+          vec4 sh = -step(h, vec4(0.0));
+          vec4 a0 = b0.xzyw + s0.xzyw * sh.xxyy;
+          vec4 a1 = b1.xzyw + s1.xzyw * sh.zzww;
+          vec3 p0 = vec3(a0.xy, h.x);
+          vec3 p1 = vec3(a0.zw, h.y);
+          vec3 p2 = vec3(a1.xy, h.z);
+          vec3 p3 = vec3(a1.zw, h.w);
+          vec4 norm = taylorInvSqrt(vec4(dot(p0,p0), dot(p1,p1), dot(p2,p2), dot(p3,p3)));
+          p0 *= norm.x; p1 *= norm.y; p2 *= norm.z; p3 *= norm.w;
+          vec4 m = max(0.6 - vec4(dot(x0,x0), dot(x1,x1), dot(x2,x2), dot(x3,x3)), 0.0);
+          m = m * m;
+          return 42.0 * dot(m*m, vec4(dot(p0,x0), dot(p1,x1), dot(p2,x2), dot(p3,x3)));
+        }
+
+        void main() {
+          vec3 pos = position;
+
+          // 多频流体波纹
+          float n1 = snoise(pos * 1.65 + vec3(uTime * 0.55, -uTime * 0.4, uTime * 0.35));
+          float n2 = snoise(pos * 3.4 - vec3(uTime * 0.8));
+          float combinedNoise = n1 * 0.72 + n2 * 0.28;
+          vNoise = combinedNoise;
+
+          // 聆听态亲和有机波瓣调制 (呼应设计稿左侧的柔和流线轮廓)
+          float lobe = sin(pos.x * 2.6) * cos(pos.y * 2.2) * 0.16 * uHeartMorph;
+          float topIndent = smoothstep(0.3, 1.0, pos.y) * (1.0 - smoothstep(0.0, 0.55, abs(pos.x))) * 0.24 * uHeartMorph;
+
+          float dynamicAmp = uMorphAmp * (0.65 + uAudio * 1.45);
+          float displacement = combinedNoise * dynamicAmp + lobe - topIndent;
+
+          pos += normal * displacement;
+
+          vec4 mvPosition = modelViewMatrix * vec4(pos, 1.0);
+          vViewPosition = -mvPosition.xyz;
+          vNormal = normalize(normalMatrix * normal);
+          gl_Position = projectionMatrix * mvPosition;
+        }
+      `;
+
+      const fragmentShader = `
+        uniform vec3 uColorA;
+        uniform vec3 uColorB;
+        uniform vec3 uRimColor;
+        uniform float uAudio;
+        varying vec3 vNormal;
+        varying vec3 vViewPosition;
+        varying float vNoise;
+
+        void main() {
+          vec3 normal = normalize(vNormal);
+          vec3 viewDir = normalize(vViewPosition);
+
+          // 菲涅尔边缘通透发光
+          float fresnel = pow(1.0 - max(dot(viewDir, normal), 0.0), 2.4);
+
+          // 流体双色混融
+          float mixFactor = smoothstep(-0.55, 0.65, vNoise + uAudio * 0.25);
+          vec3 baseCol = mix(uColorA, uColorB, mixFactor);
+
+          // 内部深邃半透明质感 + 镜面高光
+          vec3 lightDir = normalize(vec3(0.6, 0.85, 1.0));
+          vec3 halfDir = normalize(lightDir + viewDir);
+          float spec = pow(max(dot(normal, halfDir), 0.0), 42.0);
+
+          vec3 finalColor = baseCol * (0.45 + 0.55 * fresnel) + uRimColor * fresnel * 1.35 + vec3(1.0) * spec * 0.85;
+          float alpha = clamp(0.32 + fresnel * 0.68 + spec * 0.4, 0.28, 0.96);
+
+          gl_FragColor = vec4(finalColor, alpha);
+        }
+      `;
+
+      const material = new THREE.ShaderMaterial({
+        uniforms: coreUniforms,
+        vertexShader,
+        fragmentShader,
+        transparent: true,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending
+      });
+
+      coreMesh = new THREE.Mesh(geometry, material);
+      soulRoot.add(coreMesh);
+    }
+
+    /**
+     * 2. 内部神经网络闪电分叉脉络 (思考状态高光特征)
+     */
+    function buildNeuralFilaments() {
+      neuralGroup = new THREE.Group();
+      soulRoot.add(neuralGroup);
+
+      const branchCount = 22;
+      for (let i = 0; i < branchCount; i++) {
+        const points = [];
+        // 从中心奇点向外放射折线闪电
+        const dir = new THREE.Vector3(
+          (Math.random() - 0.5) * 2,
+          (Math.random() - 0.5) * 2,
+          (Math.random() - 0.5) * 2
+        ).normalize();
+
+        let curr = new THREE.Vector3(0, 0, 0);
+        points.push(curr.clone());
+
+        const segments = 6;
+        for (let s = 1; s <= segments; s++) {
+          const stepLen = 0.16;
+          const jitter = new THREE.Vector3(
+            (Math.random() - 0.5) * 0.14,
+            (Math.random() - 0.5) * 0.14,
+            (Math.random() - 0.5) * 0.14
+          );
+          curr = curr.clone().addScaledVector(dir, stepLen).add(jitter);
+          points.push(curr);
+        }
+
+        const geo = new THREE.BufferGeometry().setFromPoints(points);
+        const mat = new THREE.LineBasicMaterial({
+          color: i % 2 === 0 ? 0xc084fc : 0x38bdf8,
+          transparent: true,
+          opacity: 0.1,
+          blending: THREE.AdditiveBlending
+        });
+
+        const line = new THREE.Line(geo, mat);
+        line.userData = {
+          phase: Math.random() * Math.PI * 2,
+          speed: 3 + Math.random() * 5
+        };
+        neuralGroup.add(line);
+        neuralLines.push(line);
+      }
+    }
+
+    /**
+     * 3. 中心星芒奇点 (对应待机态中心十字璀璨星光)
+     */
+    function buildInnerStarSpark() {
+      const canvas = document.createElement('canvas');
+      canvas.width = 256;
+      canvas.height = 256;
+      const ctx = canvas.getContext('2d');
+
+      const cx = 128, cy = 128;
+      // 柔和径向光晕
+      const grad = ctx.createRadialGradient(cx, cy, 0, cx, cy, 120);
+      grad.addColorStop(0, 'rgba(255, 255, 255, 1)');
+      grad.addColorStop(0.18, 'rgba(254, 243, 199, 0.85)');
+      grad.addColorStop(0.45, 'rgba(186, 230, 253, 0.25)');
+      grad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, 256, 256);
+
+      // 十字星芒射线
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.9)';
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.moveTo(cx - 95, cy); ctx.lineTo(cx + 95, cy);
+      ctx.moveTo(cx, cy - 95); ctx.lineTo(cx, cy + 95);
+      ctx.stroke();
+
+      const tex = new THREE.CanvasTexture(canvas);
+      const mat = new THREE.SpriteMaterial({
+        map: tex,
+        transparent: true,
+        blending: THREE.AdditiveBlending,
+        opacity: 0.9
+      });
+      innerSparkSprite = new THREE.Sprite(mat);
+      innerSparkSprite.scale.set(1.35, 1.35, 1);
+      soulRoot.add(innerSparkSprite);
+    }
+
+    /**
+     * 4. 外层通透玻璃约束球壳 (还原设计稿晶莹剔透的玻璃球包裹感)
+     */
+    function buildOuterGlassShell() {
+      const geo = new THREE.SphereGeometry(2.05, 64, 64);
+
+      outerGlassUniforms = {
+        uRimColor: { value: currentParams.rimColor.clone() },
+        uTime:     { value: 0 }
+      };
+
+      const mat = new THREE.ShaderMaterial({
+        uniforms: outerGlassUniforms,
+        vertexShader: `
+          varying vec3 vNormal;
+          varying vec3 vViewPos;
+          varying vec3 vWorldPos;
+          void main() {
+            vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
+            vViewPos = -mvPos.xyz;
+            vNormal = normalize(normalMatrix * normal);
+            vWorldPos = position;
+            gl_Position = projectionMatrix * mvPos;
+          }
+        `,
+        fragmentShader: `
+          uniform vec3 uRimColor;
+          uniform float uTime;
+          varying vec3 vNormal;
+          varying vec3 vViewPos;
+          varying vec3 vWorldPos;
+          void main() {
+            vec3 n = normalize(vNormal);
+            vec3 v = normalize(vViewPos);
+            float fresnel = pow(1.0 - max(dot(v, n), 0.0), 3.6);
+
+            // 顶部弧形玻璃反光高光带
+            vec3 light1 = normalize(vec3(-0.45, 0.85, 0.65));
+            float spec1 = pow(max(dot(reflect(-light1, n), v), 0.0), 64.0);
+
+            vec3 light2 = normalize(vec3(0.6, -0.7, 0.5));
+            float spec2 = pow(max(dot(reflect(-light2, n), v), 0.0), 32.0);
+
+            // 微弱极光色散环
+            float band = sin(vWorldPos.y * 4.5 + uTime * 0.8) * 0.5 + 0.5;
+            vec3 glassCol = mix(vec3(0.75, 0.88, 1.0), uRimColor, 0.55 + band * 0.25);
+
+            vec3 col = glassCol * fresnel * 1.4 + vec3(1.0) * (spec1 * 0.95 + spec2 * 0.35);
+            float alpha = clamp(fresnel * 0.62 + spec1 * 0.75 + spec2 * 0.25, 0.0, 0.85);
+            gl_FragColor = vec4(col, alpha);
+          }
+        `,
+        transparent: true,
+        depthWrite: false,
+        side: THREE.FrontSide,
+        blending: THREE.AdditiveBlending
+      });
+
+      outerGlassMesh = new THREE.Mesh(geo, mat);
+      soulRoot.add(outerGlassMesh);
+    }
+
+    /**
+     * 5. 多层 3D 陀螺仪轨道星环与精密 HUD 刻度环
+     */
+    function buildGyroscopeRings() {
+      const ringSpecs = [
+        { radius: 1.52, tube: 0.012, tiltX: 0.45,  tiltY: 0.2,  speedZ: 0.8,  speedY: 0.3,  dashed: false },
+        { radius: 1.68, tube: 0.008, tiltX: -0.65, tiltY: 0.35, speedZ: -0.6, speedY: 0.45, dashed: true  },
+        { radius: 1.84, tube: 0.015, tiltX: 1.15,  tiltY: -0.4, speedZ: 0.5,  speedY: -0.35,dashed: false },
+        { radius: 2.18, tube: 0.006, tiltX: 0.15,  tiltY: 0.1,  speedZ: -0.25,speedY: 0.15, dashed: true  }
+      ];
+
+      ringSpecs.forEach((spec, idx) => {
+        const ringGroup = new THREE.Group();
+        ringGroup.rotation.set(spec.tiltX, spec.tiltY, 0);
+
+        if (!spec.dashed) {
+          // 连续流光能量环
+          const geo = new THREE.TorusGeometry(spec.radius, spec.tube, 16, 128);
+          const mat = new THREE.MeshBasicMaterial({
+            color: 0xbae6fd,
+            transparent: true,
+            opacity: 0.42,
+            blending: THREE.AdditiveBlending
+          });
+          const mesh = new THREE.Mesh(geo, mat);
+          ringGroup.add(mesh);
+        } else {
+          // 精密 HUD 刻度虚线环 (呼应设计稿外圈科技微刻度)
+          const tickCount = 72;
+          const tickPoints = [];
+          for (let i = 0; i < tickCount; i++) {
+            const a1 = (i / tickCount) * Math.PI * 2;
+            const a2 = ((i + 0.45) / tickCount) * Math.PI * 2;
+            tickPoints.push(new THREE.Vector3(Math.cos(a1) * spec.radius, Math.sin(a1) * spec.radius, 0));
+            tickPoints.push(new THREE.Vector3(Math.cos(a2) * spec.radius, Math.sin(a2) * spec.radius, 0));
+          }
+          const geo = new THREE.BufferGeometry().setFromPoints(tickPoints);
+          const mat = new THREE.LineBasicMaterial({
+            color: 0x93c5fd,
+            transparent: true,
+            opacity: 0.38,
+            blending: THREE.AdditiveBlending
+          });
+          const lines = new THREE.LineSegments(geo, mat);
+          ringGroup.add(lines);
+        }
+
+        ringGroup.userData = {
+          baseTiltX: spec.tiltX,
+          baseTiltY: spec.tiltY,
+          speedZ: spec.speedZ,
+          speedY: spec.speedY
+        };
+
+        soulRoot.add(ringGroup);
+        gyroRings.push(ringGroup);
+      });
+    }
+
+    /**
+     * 6. 悬浮透明棱镜数据立方体 (对应参考图思考态环绕的半透明小方块)
+     */
+    function buildFloatingDataCubes() {
+      const cubeCount = 8;
+      const boxGeo = new THREE.BoxGeometry(0.16, 0.16, 0.16);
+      const edgesGeo = new THREE.EdgesGeometry(boxGeo);
+
+      for (let i = 0; i < cubeCount; i++) {
+        const pivot = new THREE.Group();
+
+        const fillMat = new THREE.MeshBasicMaterial({
+          color: 0xa5b4fc,
+          transparent: true,
+          opacity: 0.22,
+          blending: THREE.AdditiveBlending
+        });
+        const edgeMat = new THREE.LineBasicMaterial({
+          color: 0xe0e7ff,
+          transparent: true,
+          opacity: 0.75,
+          blending: THREE.AdditiveBlending
+        });
+
+        const cubeMesh = new THREE.Mesh(boxGeo, fillMat);
+        const wireMesh = new THREE.LineSegments(edgesGeo, edgeMat);
+        cubeMesh.add(wireMesh);
+
+        const angle = (i / cubeCount) * Math.PI * 2;
+        const radius = 1.72 + (i % 3) * 0.26;
+        const yOffset = ((i % 2 === 0 ? 1 : -1) * (0.35 + (i % 3) * 0.28));
+
+        cubeMesh.position.set(Math.cos(angle) * radius, yOffset, Math.sin(angle) * radius);
+        pivot.add(cubeMesh);
+
+        pivot.userData = {
+          orbitSpeed: (0.4 + (i % 4) * 0.18) * (i % 2 === 0 ? 1 : -1),
+          selfRotSpeed: 0.02 + Math.random() * 0.02,
+          floatPhase: i * 1.1
+        };
+
+        soulRoot.add(pivot);
+        dataCubes.push({ pivot, cubeMesh });
+      }
+    }
+
+    /**
+     * 7. 横向贯穿声波能量丝带 (对应设计稿左右延伸的声波涟漪轨迹)
+     */
+    function buildHarmonicWaveRibbons() {
+      const ribbonCount = 3;
+      for (let r = 0; r < ribbonCount; r++) {
+        const segs = 120;
+        const positions = new Float32Array((segs + 1) * 3);
+        const geo = new THREE.BufferGeometry();
+        geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+
+        const mat = new THREE.LineBasicMaterial({
+          color: r === 0 ? 0x5eead4 : (r === 1 ? 0x38bdf8 : 0xc084fc),
+          transparent: true,
+          opacity: 0.55,
+          blending: THREE.AdditiveBlending
+        });
+
+        const line = new THREE.Line(geo, mat);
+        line.userData = {
+          segs,
+          phaseOffset: r * 1.4,
+          freqMult: 1.0 + r * 0.45
+        };
+        soulRoot.add(line);
+        waveRibbons.push(line);
+      }
+    }
+
+    /**
+     * 8. 环绕灵魂的星尘量子微粒场
+     */
+    function buildAmbientSoulParticles() {
+      const count = 260;
+      const geo = new THREE.BufferGeometry();
+      particlePositions = new Float32Array(count * 3);
+      particleVelocities = [];
+
+      for (let i = 0; i < count; i++) {
+        const r = 1.15 + Math.random() * 1.65;
+        const theta = Math.random() * Math.PI * 2;
+        const phi = Math.acos(2 * Math.random() - 1);
+
+        particlePositions[i * 3]     = r * Math.sin(phi) * Math.cos(theta);
+        particlePositions[i * 3 + 1] = r * Math.sin(phi) * Math.sin(theta);
+        particlePositions[i * 3 + 2] = r * Math.cos(phi);
+
+        particleVelocities.push({
+          radius: r,
+          theta,
+          phi,
+          speed: (0.15 + Math.random() * 0.45) * (Math.random() > 0.5 ? 1 : -1)
+        });
+      }
+
+      geo.setAttribute('position', new THREE.BufferAttribute(particlePositions, 3));
+
+      const mat = new THREE.PointsMaterial({
+        color: 0xe0f2fe,
+        size: 0.032,
+        transparent: true,
+        opacity: 0.75,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false
+      });
+
+      particleSystem = new THREE.Points(geo, mat);
+      soulRoot.add(particleSystem);
+    }
+
+    /**
+     * 主渲染与物理插值动画循环
+     */
+    const clock = new THREE.Clock();
+    function animate() {
+      requestAnimationFrame(animate);
+      const dt = Math.min(clock.getDelta(), 0.05);
+      const elapsed = clock.getElapsedTime();
+
+      // 1. 计算实时音量/能量级 (0.0 ~ 1.0)
+      const audioLevel = computeCurrentAudioLevel(elapsed);
+
+      // 2. 平滑插值过渡状态色彩与动力学参数
+      const lerpRate = 1.0 - Math.exp(-dt * 4.5);
+      currentParams.coreColorA.lerp(targetConfig.coreColorA, lerpRate);
+      currentParams.coreColorB.lerp(targetConfig.coreColorB, lerpRate);
+      currentParams.rimColor.lerp(targetConfig.rimColor, lerpRate);
+      currentParams.ringColor.lerp(targetConfig.ringColor, lerpRate);
+
+      currentParams.morphSpeed  += (targetConfig.morphSpeed  - currentParams.morphSpeed)  * lerpRate;
+      currentParams.morphAmp    += (targetConfig.morphAmp    - currentParams.morphAmp)    * lerpRate;
+      currentParams.ringSpeed   += (targetConfig.ringSpeed   - currentParams.ringSpeed)   * lerpRate;
+      currentParams.heartMorph  += (targetConfig.heartMorph  - currentParams.heartMorph)  * lerpRate;
+      currentParams.neuralAlpha += (targetConfig.neuralAlpha - currentParams.neuralAlpha) * lerpRate;
+      currentParams.cubeScale   += (targetConfig.cubeScale   - currentParams.cubeScale)   * lerpRate;
+      currentParams.waveAlpha   += (targetConfig.waveAlpha   - currentParams.waveAlpha)   * lerpRate;
+
+      // 3. 更新液态内核着色器
+      coreUniforms.uTime.value += dt * currentParams.morphSpeed;
+      coreUniforms.uAudio.value = audioLevel;
+      coreUniforms.uMorphAmp.value = currentParams.morphAmp;
+      coreUniforms.uHeartMorph.value = currentParams.heartMorph;
+      coreUniforms.uColorA.value.copy(currentParams.coreColorA);
+      coreUniforms.uColorB.value.copy(currentParams.coreColorB);
+      coreUniforms.uRimColor.value.copy(currentParams.rimColor);
+
+      // 随音频呼吸缩放内核
+      const corePulse = 1.0 + Math.sin(elapsed * 2.2) * 0.03 + audioLevel * 0.14;
+      coreMesh.scale.setScalar(corePulse);
+
+      // 4. 更新外层玻璃壳极光边缘色
+      outerGlassUniforms.uRimColor.value.copy(currentParams.rimColor);
+      outerGlassUniforms.uTime.value = elapsed;
+
+      // 5. 更新中心星芒奇点 (待机态最明亮，说话态随音浪闪烁)
+      const sparkScale = (currentState === 'idle' ? 1.45 : 0.85) + Math.sin(elapsed * 3.5) * 0.15 + audioLevel * 0.65;
+      innerSparkSprite.scale.set(sparkScale, sparkScale, 1);
+      innerSparkSprite.material.opacity = currentState === 'idle' ? 0.92 : (0.45 + audioLevel * 0.5);
+
+      // 6. 更新内部神经闪电脉络 (思考态高频电弧闪烁)
+      neuralGroup.rotation.y += dt * 0.45 * currentParams.ringSpeed;
+      neuralGroup.rotation.z -= dt * 0.25 * currentParams.ringSpeed;
+      neuralLines.forEach(line => {
+        const flicker = Math.sin(elapsed * line.userData.speed + line.userData.phase) * 0.5 + 0.5;
+        line.material.opacity = currentParams.neuralAlpha * (0.25 + flicker * 0.75);
+        line.material.color.copy(currentParams.coreColorA);
+      });
+
+      // 7. 更新多层陀螺仪轨道星环
+      gyroRings.forEach((ring, i) => {
+        ring.rotation.z += dt * ring.userData.speedZ * currentParams.ringSpeed;
+        ring.rotation.y += dt * ring.userData.speedY * currentParams.ringSpeed;
+        ring.children.forEach(child => {
+          if (child.material) {
+            child.material.color.copy(currentParams.ringColor);
+            child.material.opacity = 0.28 + audioLevel * 0.35;
+          }
+        });
+      });
+
+      // 8. 更新悬浮透明数据立方体
+      dataCubes.forEach(({ pivot, cubeMesh }) => {
+        pivot.rotation.y += dt * pivot.userData.orbitSpeed * (0.6 + currentParams.ringSpeed * 0.5);
+        cubeMesh.rotation.x += pivot.userData.selfRotSpeed;
+        cubeMesh.rotation.y += pivot.userData.selfRotSpeed * 1.2;
+        const s = currentParams.cubeScale * (0.85 + Math.sin(elapsed * 2.5 + pivot.userData.floatPhase) * 0.15);
+        cubeMesh.scale.setScalar(Math.max(0.01, s));
+      });
+
+      // 9. 更新贯穿左右的声波能量丝带
+      waveRibbons.forEach(ribbon => {
+        const posAttr = ribbon.geometry.attributes.position;
+        const segs = ribbon.userData.segs;
+        const span = 5.6;
+        for (let i = 0; i <= segs; i++) {
+          const t = i / segs;
+          const x = (t - 0.5) * span;
+          // 中心包络函数：两侧渐弱，靠近球体处波动最丰富
+          const envelope = Math.sin(t * Math.PI);
+          const wave = Math.sin(x * 3.8 * ribbon.userData.freqMult - elapsed * 5.5 + ribbon.userData.phaseOffset)
+                     * Math.cos(x * 1.9 + elapsed * 2.4);
+          const amp = (0.06 + audioLevel * 0.52) * envelope;
+          posAttr.setXYZ(i, x, wave * amp, Math.sin(x * 2.0 + elapsed) * 0.12 * envelope);
+        }
+        posAttr.needsUpdate = true;
+        ribbon.material.opacity = currentParams.waveAlpha * (0.25 + audioLevel * 0.75);
+        ribbon.material.color.copy(currentParams.coreColorA);
+      });
+
+      // 10. 更新星尘微粒场
+      const pAttr = particleSystem.geometry.attributes.position;
+      for (let i = 0; i < particleVelocities.length; i++) {
+        const pv = particleVelocities[i];
+        pv.theta += dt * pv.speed * (0.5 + currentParams.ringSpeed * 0.4);
+        const rMod = pv.radius + Math.sin(elapsed * 2.0 + i) * 0.06 + audioLevel * 0.18;
+        pAttr.setXYZ(
+          i,
+          rMod * Math.sin(pv.phi) * Math.cos(pv.theta),
+          rMod * Math.sin(pv.phi) * Math.sin(pv.theta),
+          rMod * Math.cos(pv.phi)
+        );
+      }
+      pAttr.needsUpdate = true;
+      particleSystem.material.color.copy(currentParams.ringColor);
+
+      // 11. 拖拽阻尼视角交互 + 悬浮呼吸感
+      if (!isDragging && (Math.abs(dragVelocity.x) > 0.00005 || Math.abs(dragVelocity.y) > 0.00005)) {
+        targetRotation.y += dragVelocity.y;
+        targetRotation.x = Math.max(-1.1, Math.min(1.1, targetRotation.x + dragVelocity.x));
+        dragVelocity.x *= 0.95;
+        dragVelocity.y *= 0.95;
+      }
+      currentRotation.x += (targetRotation.x - currentRotation.x) * 0.08;
+      currentRotation.y += (targetRotation.y - currentRotation.y) * 0.08;
+      soulRoot.rotation.x = currentRotation.x + Math.sin(elapsed * 0.7) * 0.04;
+      soulRoot.rotation.y = currentRotation.y + elapsed * 0.08;
+      soulRoot.position.y = Math.sin(elapsed * 1.3) * 0.06;
+
+      renderer.render(scene, camera);
+    }
+
+    /**
+     * 计算当前帧的声学能量级 (支持外部 API、真实麦克风或智能仿真波形)
+     */
+    function computeCurrentAudioLevel(elapsed) {
+      // 优先级 1：外部 Agent 主动推送的实时音量
+      if (typeof externalAudioLevel === 'number') {
+        return Math.max(0, Math.min(1, externalAudioLevel));
+      }
+
+      // 优先级 2：根据当前状态生成具有生命律动的模拟声波
+      if (currentState === 'idle') {
+        return 0.12 + (Math.sin(elapsed * 1.6) * 0.5 + 0.5) * 0.1;
+      }
+      if (currentState === 'thinking') {
+        return 0.35 + (Math.sin(elapsed * 7.5) * 0.5 + 0.5) * 0.25;
+      }
+      // 聆听中 / 回复中：模拟自然人声语调起伏 + 滑块基准增益
+      const cadence = Math.sin(elapsed * 4.2) * 0.35
+                    + Math.sin(elapsed * 9.7) * 0.25
+                    + Math.cos(elapsed * 2.1) * 0.2;
+      const simulated = Math.max(0.08, (0.45 + cadence) * (0.45 * 1.55));
+      return Math.min(1, simulated);
+    }
+
+    function onWindowResize() {
+      camera.aspect = window.innerWidth / window.innerHeight;
+      camera.updateProjectionMatrix();
+      updateCameraDistance();
+      renderer.setSize(window.innerWidth, window.innerHeight);
+    }
+
+
+    function setTransparentMode(enabled = true) {
+      const active = Boolean(enabled);
+      const container = document.getElementById('canvas-container');
+      const bgc = active ? '#000000' : '#2A2A33';
+      [document.documentElement, document.body, container].forEach(e => {
+        if (e) e.style.setProperty('background', bgc, 'important');
+      });
+      if (renderer) renderer.setClearColor(active ? 0x000000 : 0x2A2A33, 1);
+    }
+
+    window.ComputerSoulAgent = {
+      setState(state) {
+        if (!STATE_CONFIGS[state]) return;
+        currentState = state;
+        targetConfig = STATE_CONFIGS[state];
+      },
+      setAudioLevel(level) {
+        externalAudioLevel = (typeof level === 'number') ? Math.max(0, Math.min(1, level)) : null;
+      },
+      toggleMic: () => false,
+      setMicEnabled: () => false,
+      setTransparentMode,
+      setTransparentBackground: setTransparentMode,
+      getState: () => currentState
+    };
+
+    initSoulScene();
+    animate();
+    window.ComputerSoulAgent.ready = true;
+    window.live2dStart = function() {};
+    window.live2dStop = function() {};
+  </script>
+</body>
+</html>

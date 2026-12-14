@@ -1,0 +1,10 @@
+{
+  "provider": "compatible",
+  "api_key": "",
+  "model": "gemini-3.5-flash-lite",
+  "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+  "language": "zh",
+  "permission_mode": "approve",
+  "hotkey": "Ctrl+Alt+Space",
+  "voice_hotkey": "Ctrl+Alt+V"
+}

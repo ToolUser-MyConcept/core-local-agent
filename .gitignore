@@ -1,0 +1,34 @@
+# Core — Local Agent 仓库忽略规则（P2，2026-12-14）
+# 原则：只入库源码、测试、soul 设定与 MCP 固定清单；
+# 密钥、配置、记忆、日志、模型与第三方大文件一律不入库。
+
+# 本地状态与密钥（config 在 ~/.wbagent，本就不在仓库内，双保险）
+.wbagent/
+config.json
+config.json.bak*
+*.log
+*.log.*
+
+# 个人记忆（含私人内容，默认不入库）
+Core/记忆/
+
+# 模型与工具大文件（MCP 固定清单例外）
+models/
+tools/*
+!tools/mcp
+tools/mcp/*
+!tools/mcp/manifest.json
+backup/
+
+# WebView2 运行时档案（含 Cookie/历史，绝不入库）
+**/host.exe.WebView2/
+
+# 二进制（vendor JS 为 MIT 且文件头含许可证，入库）
+*.exe
+*.dll
+
+# 缓存与临时文件
+__pycache__/
+*.pyc
+*.tmp
+ship_tmp/

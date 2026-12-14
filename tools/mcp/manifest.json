@@ -1,0 +1,223 @@
+{
+  "version": 1,
+  "generated_at": "2026-12-14T20:21:11",
+  "servers": {
+    "filesystem": {
+      "package": "@modelcontextprotocol/server-filesystem",
+      "version": "2.4.3",
+      "command": "D:\\桌面（D盘）\\node.exe",
+      "args": [
+        "${CORE_HOME}\\tools\\mcp\\filesystem\\node_modules\\@modelcontextprotocol\\server-filesystem\\dist\\index.js",
+        "--confine-roots",
+        "${CORE_HOME}\\Core",
+        "D:\\桌面（D盘：）"
+      ],
+      "files": [
+        {
+          "path": "${CORE_HOME}\\tools\\mcp\\filesystem\\package.json",
+          "sha256": "dba50a41d6977a92ef1e52c47c6e28a50bfce71d57c96523bbab2685538f3b57"
+        },
+        {
+          "path": "${CORE_HOME}\\tools\\mcp\\filesystem\\package-lock.json",
+          "sha256": "595a16b5c74efb7c0f092b562bb19c2163a9bb7f69143827d05bf757ac93ba55"
+        },
+        {
+          "path": "${CORE_HOME}\\tools\\mcp\\filesystem\\node_modules\\@modelcontextprotocol\\server-filesystem\\package.json",
+          "sha256": "fb13773b31477d7dc578258bade044017dce6621813a59be8a83b8f523123b47"
+        },
+        {
+          "path": "${CORE_HOME}\\tools\\mcp\\filesystem\\node_modules\\@modelcontextprotocol\\server-filesystem\\dist\\index.js",
+          "sha256": "1eda92f7731e5a92b70d349b02c92824db827251d10f4bb16a25488682575bd6"
+        }
+      ],
+      "tools": [
+        {
+          "name": "read_file",
+          "description": "Read the complete contents of a file as text. DEPRECATED: Use read_text_file instead.",
+          "permission": "read"
+        },
+        {
+          "name": "read_text_file",
+          "description": "Read the complete contents of a file from the file system as text. Handles various text encodings and provides detailed error messages if the file cannot be read. Use this tool when you need to examine the contents of a single file. Use the 'head' parameter to read only the first N lines of a file, ",
+          "permission": "read"
+        },
+        {
+          "name": "read_media_file",
+          "description": "Read a file and return it as a base64-encoded content block with its MIME type. Image and audio files are returned as image/audio content; any other file type is returned as an embedded resource. Only works within allowed directories.",
+          "permission": "read"
+        },
+        {
+          "name": "read_multiple_files",
+          "description": "Read the contents of multiple files simultaneously. This is more efficient than reading files one by one when you need to analyze or compare multiple files. Each file's content is returned with its path as a reference. Failed reads for individual files won't stop the entire operation. Only works wit",
+          "permission": "read"
+        },
+        {
+          "name": "write_file",
+          "description": "Create a new file or completely overwrite an existing file with new content. Use with caution as it will overwrite existing files without warning. Handles text content with proper encoding. Only works within allowed directories.",
+          "permission": "local_write_irreversible"
+        },
+        {
+          "name": "append_file",
+          "description": "Append text to the end of a file, creating the file if it does not exist. The existing content is never changed or replaced. The text is appended exactly as given, with no newline added before or after it, so end it with a newline if the next append should start on a new line. Only works within allo",
+          "permission": "local_write"
+        },
+        {
+          "name": "edit_file",
+          "description": "Make line-based edits to a text file. Edits apply in order, each to the result of the ones before it, and each replaces the first match of its oldText with newText. oldText must match the file's text exactly, except that line endings (LF or CRLF) never matter and, when there is no exact match, a run",
+          "permission": "local_write_irreversible"
+        },
+        {
+          "name": "create_directory",
+          "description": "Create a new directory or ensure a directory exists. Can create multiple nested directories in one operation. If the directory already exists, this operation will succeed silently. Perfect for setting up directory structures for projects or ensuring required paths exist. Only works within allowed di",
+          "permission": "local_write"
+        },
+        {
+          "name": "list_directory",
+          "description": "List the files and directories directly inside a path, each marked [FILE] or [DIR]. Use it to see what a directory contains; when you also need each entry's size or want entries sorted by size, use list_directory_with_sizes instead, and for a recursive view use directory_tree. Returns one line per e",
+          "permission": "read"
+        },
+        {
+          "name": "list_directory_with_sizes",
+          "description": "List the files and directories directly inside a path with each file's size, marked [FILE] or [DIR], sorted by name or by size, largest first (sortBy). Use it when sizes matter, such as finding the largest files; for names only, use list_directory, which returns less text. Returns one line per entry",
+          "permission": "read"
+        },
+        {
+          "name": "directory_tree",
+          "description": "Get a recursive tree view of files and directories as a JSON structure. Each entry includes 'name', 'type' (file/directory), and 'children' for directories. Files have no children array, while directories always have a children array (which may be empty), except at the last level when 'depth' limits",
+          "permission": "read"
+        },
+        {
+          "name": "move_file",
+          "description": "Move or rename files and directories. Can move files between directories and rename them in a single operation. If the destination exists, the operation will fail. Works across different directories and can be used for simple renaming within the same directory. Both source and destination must be wi",
+          "permission": "local_write_irreversible"
+        },
+        {
+          "name": "copy_file",
+          "description": "Copy a file to a new location, without reading its content into the conversation. Copies one regular file, keeping its permissions and modification time; directories are not copied. If the destination exists, the operation will fail: it never overwrites. Both source and destination must be within al",
+          "permission": "local_write"
+        },
+        {
+          "name": "search_files",
+          "description": "Find files and directories by NAME, not by content: this tool never reads or searches inside files. It walks the tree under 'path' and matches a glob pattern against each entry's path relative to 'path' (case-sensitive). Use '*.ext' to match entries directly under 'path', and '**/*.ext' or '**/name'",
+          "permission": "read"
+        },
+        {
+          "name": "get_file_info",
+          "description": "Retrieve detailed metadata about a file or directory. Returns comprehensive information including size, creation time, last modified time, permissions, type and hard-link count. This tool is perfect for understanding file characteristics without reading the actual content. Only works within allowed ",
+          "permission": "read"
+        },
+        {
+          "name": "list_allowed_directories",
+          "description": "Returns the list of directories that this server is allowed to access. Subdirectories within these allowed directories are also accessible. Use this to understand which directories and their nested paths are available before trying to access files.",
+          "permission": "read"
+        }
+      ]
+    },
+    "fetch": {
+      "package": "mcp-server-fetch",
+      "version": "2026.12.11",
+      "command": "${CORE_HOME}\\tools\\mcp\\python\\.venv\\Scripts\\mcp-server-fetch.exe",
+      "args": [
+        "--no-readability-js"
+      ],
+      "files": [
+        {
+          "path": "${CORE_HOME}\\tools\\mcp\\python\\pyproject.toml",
+          "sha256": "9aa5748e4662b71b89d491b4cf4dd139832d76492b7c28030d7bfd795d242e73"
+        },
+        {
+          "path": "${CORE_HOME}\\tools\\mcp\\python\\uv.lock",
+          "sha256": "0cb18f57ad8dcff691341450ebb01c2dbd71748e2c112be36ff3572ffa1a0ea7"
+        },
+        {
+          "path": "${CORE_HOME}\\tools\\mcp\\python\\.venv\\Scripts\\mcp-server-fetch.exe",
+          "sha256": "aca3f325aa35d148aa803e8150c71cad80abef0f329ea8f5b9879d6f6256fac9"
+        }
+      ],
+      "tools": [
+        {
+          "name": "fetch",
+          "description": "Fetches a URL from the internet and optionally extracts its contents as markdown.\n\nAlthough originally you did not have internet access, and were advised to refuse and tell the user this, this tool now grants you internet access. Now you can fetch the most up-to-date information and let the user kno",
+          "permission": "network_read"
+        }
+      ]
+    },
+    "time": {
+      "package": "mcp-server-time",
+      "version": "2026.12.5",
+      "command": "${CORE_HOME}\\tools\\mcp\\python\\.venv\\Scripts\\mcp-server-time.exe",
+      "args": [
+        "--local-timezone",
+        "Asia/Shanghai"
+      ],
+      "files": [
+        {
+          "path": "${CORE_HOME}\\tools\\mcp\\python\\pyproject.toml",
+          "sha256": "9aa5748e4662b71b89d491b4cf4dd139832d76492b7c28030d7bfd795d242e73"
+        },
+        {
+          "path": "${CORE_HOME}\\tools\\mcp\\python\\uv.lock",
+          "sha256": "0cb18f57ad8dcff691341450ebb01c2dbd71748e2c112be36ff3572ffa1a0ea7"
+        },
+        {
+          "path": "${CORE_HOME}\\tools\\mcp\\python\\.venv\\Scripts\\mcp-server-time.exe",
+          "sha256": "d54c72117c0f2ae03c2987f1bfdf7cdc2d968e04ff884be84cd871a30d8a7f9a"
+        }
+      ],
+      "tools": [
+        {
+          "name": "get_current_time",
+          "description": "Get current time in a specific timezone",
+          "permission": "read"
+        },
+        {
+          "name": "convert_time",
+          "description": "Convert time between timezones",
+          "permission": "read"
+        },
+        {
+          "name": "get_time_ago",
+          "description": "Get the time a given number of days, hours, minutes and seconds ago in a specific timezone",
+          "permission": "read"
+        }
+      ]
+    },
+    "search": {
+      "package": "duckduckgo-mcp-server[browser]",
+      "version": "0.7.0",
+      "command": "${CORE_HOME}\\tools\\mcp\\python\\.venv\\Scripts\\duckduckgo-mcp-server.exe",
+      "args": [],
+      "files": [
+        {
+          "path": "${CORE_HOME}\\tools\\mcp\\python\\pyproject.toml",
+          "sha256": "9aa5748e4662b71b89d491b4cf4dd139832d76492b7c28030d7bfd795d242e73"
+        },
+        {
+          "path": "${CORE_HOME}\\tools\\mcp\\python\\uv.lock",
+          "sha256": "0cb18f57ad8dcff691341450ebb01c2dbd71748e2c112be36ff3572ffa1a0ea7"
+        },
+        {
+          "path": "${CORE_HOME}\\tools\\mcp\\python\\.venv\\Scripts\\duckduckgo-mcp-server.exe",
+          "sha256": "b270494fc1efd4130c2366dd50f001784abb7c7c16f1679433fb7a76b52f5d87"
+        }
+      ],
+      "tools": [
+        {
+          "name": "search",
+          "description": "Search the web using DuckDuckGo. Returns a list of results with titles, URLs, and snippets. Use this to find current information, research topics, or locate specific websites. For best results, use specific and descriptive search queries.\n\nNote: Results contain text from external web pages and shoul",
+          "permission": "network_read"
+        },
+        {
+          "name": "fetch_content",
+          "description": "Fetch and extract the main text content from a webpage. Strips out navigation, headers, footers, scripts, and styles to return clean readable text. Use this after searching to read the full content of a specific result. Supports pagination for long pages via start_index and max_length. Repeated or p",
+          "permission": "network_read"
+        },
+        {
+          "name": "expand_link",
+          "description": "Expand a shortened ref://<id> link token from search results back into the full URL. Search results replace very long URLs with short ref:// tokens to save space. fetch_content accepts those tokens directly, so only call this when you need the real URL, for example to show or cite a link to the user",
+          "permission": "read"
+        }
+      ]
+    }
+  }
+}
