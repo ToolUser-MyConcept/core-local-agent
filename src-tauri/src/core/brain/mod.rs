@@ -150,6 +150,7 @@ impl BrainService {
             "voice_hotkey": if store::cfg_str(&cfg, "voice_hotkey").is_empty() { "Ctrl+Alt+V" } else { store::cfg_str(&cfg, "voice_hotkey") },
             "budget": store::budget_snapshot(&self.paths, &cfg),
             "retention_text": store::RETENTION_TEXT,
+            "perception": store::latest_activity(&self.paths, &cfg),
         })
     }
 

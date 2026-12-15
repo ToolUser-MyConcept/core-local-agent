@@ -205,8 +205,9 @@ function Panel() {
     if (e.type === "settings") refresh();
   }, state !== null);
 
-  const send = async () => {
-    const text = input.trim();
+  const send = () => void sendText(input);
+  const sendText = async (raw: string) => {
+    const text = raw.trim();
     if (!text || busy) return;
     setInput("");
     setHistTab("today");
@@ -256,47 +257,81 @@ function Panel() {
     await api.approve(id, approved).catch(() => {});
   };
 
+  const perceptionChips = [
+    t("suggest_what_doing", lang),
+    t("suggest_summarize", lang),
+    t("suggest_next", lang),
+  ];
+  const replyChips = [
+    t("reply_expand", lang),
+    t("reply_example", lang),
+    t("reply_next_step", lang),
+  ];
+
   return (
-    <div className="panel">
-      <header className="topbar" data-tauri-drag-region>
-        <span className="title">{t("app_name", lang)}</span>
+    <div className="panel floating">
+      {view === "chat" && (
+        <div className="orb-circle-top" aria-hidden="true">
+          <Orb state={orbState} black />
+        </div>
+      )}
+      <header className="identity-row" data-tauri-drag-region>
+        <span className="title">
+          {t("app_name", lang)}
+          <span className="deep"> · {t("deep_perception", lang)}</span>
+        </span>
         <span className="topbar-actions">
           <button onClick={() => setView(view === "history" ? "chat" : "history")}>
             {t("chat_history", lang)}
           </button>
-          <button onClick={() => showWindow("settings")} title={t("settings", lang)}>⚙</button>
-          <button onClick={hideSelf} title="Esc">×</button>
+          <button onClick={() => showWindow("settings")} title={t("settings", lang)} aria-label={t("settings", lang)}>⚙</button>
+          <button onClick={hideSelf} title="Esc" aria-label="close">×</button>
         </span>
       </header>
-{view === "history" && (
+      <div className="battery-row" data-tauri-drag-region>
+        <span>🖱 {t("mouse_battery", lang)} --%</span>
+        <span>⌨ {t("keyboard_battery", lang)} --%</span>
+      </div>
+      {view === "history" ? (
         <>
-          <div className="hist-head">
+          <div className="hist-head acrylic">
             <button onClick={() => setView("chat")}>← {t("back", lang)}</button>
             <span>{t("chat_history", lang)}</span>
           </div>
-      <nav className="hist-tabs">
-        {(
-          [
-            ["today", "hist_today"],
-            ["yesterday", "hist_yesterday"],
-            ["earlier", "hist_earlier"],
-          ] as [HistTab, string][]
-        ).map(([key, label]) => (
-          <button
-            key={key}
-            className={histTab === key ? "on" : ""}
-            onClick={() => setHistTab(key)}
-          >
-            {t(label, lang)}
-            {groups[key].length > 0 ? ` (${groups[key].length})` : ""}
-          </button>
-        ))}
-      </nav>
+          <nav className="hist-tabs acrylic">
+            {(
+              [
+                ["today", "hist_today"],
+                ["yesterday", "hist_yesterday"],
+                ["earlier", "hist_earlier"],
+              ] as [HistTab, string][]
+            ).map(([key, label]) => (
+              <button
+                key={key}
+                className={histTab === key ? "on" : ""}
+                onClick={() => setHistTab(key)}
+              >
+                {t(label, lang)}
+                {groups[key].length > 0 ? ` (${groups[key].length})` : ""}
+              </button>
+            ))}
+          </nav>
         </>
-      )}
-      {view === "chat" && (
-        <div className="orb-wrap">
-          <Orb state={orbState} />
+      ) : (
+        <div className="perception">
+          <div className="perception-pill acrylic">
+            <span aria-hidden="true">👁</span>
+            <span className="perception-text">
+              {t("screen_perception", lang)}：{state?.perception || t("perception_none", lang)}
+            </span>
+          </div>
+          <div className="chip-row">
+            {perceptionChips.map((c) => (
+              <button key={c} className="chip acrylic" disabled={busy} onClick={() => void sendText(c)}>
+                {c}
+              </button>
+            ))}
+          </div>
         </div>
       )}
       <div className="messages" ref={scrollRef}>
@@ -312,31 +347,42 @@ function Panel() {
             {m.date && m.date !== msgs[i - 1]?.date && (
               <div className="date-sep">{m.date}</div>
             )}
-            <div className={`msg ${m.role}`}>{m.text}</div>
+            <div className={`msg ${m.role}`}>
+              {m.text}
+              {view === "chat" && m.role === "assistant" && (
+                <span className="reply-chips">
+                  {replyChips.map((c) => (
+                    <button key={c} className="chip small" disabled={busy} onClick={() => void sendText(c)}>
+                      {c}
+                    </button>
+                  ))}
+                </span>
+              )}
+            </div>
           </div>
         ))}
         {status && <div className="status">{status}</div>}
       </div>
       {view === "chat" && (
-      <footer className="composer">
-        <textarea
-          value={input}
-          rows={2}
-          placeholder={t("input_hint", lang)}
-          onChange={(e) => setInput(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === "Enter" && !e.shiftKey) {
-              e.preventDefault();
-              send();
-            } else if (e.key === "Escape") {
-              hideSelf();
-            }
-          }}
-        />
-        <button className="send" onClick={send} disabled={busy}>
-          {t("send", lang)}
-        </button>
-      </footer>
+        <footer className="composer acrylic">
+          <textarea
+            value={input}
+            rows={2}
+            placeholder={t("input_hint", lang)}
+            onChange={(e) => setInput(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.shiftKey) {
+                e.preventDefault();
+                send();
+              } else if (e.key === "Escape") {
+                hideSelf();
+              }
+            }}
+          />
+          <button className="send" onClick={send} disabled={busy} aria-label={t("send", lang)} title={t("send", lang)}>
+            ➜
+          </button>
+        </footer>
       )}
       {approval && (
         <div className="approval-mask">

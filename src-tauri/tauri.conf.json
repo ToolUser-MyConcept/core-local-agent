@@ -16,13 +16,7 @@
         "title": "主机智能体",
         "transparent": true,
         "url": "index.html#/",
-        "width": 420,
-        "windowEffects": {
-          "effects": [
-            "acrylic"
-          ],
-          "state": "active"
-        }
+        "width": 420
       },
       {
         "decorations": false,

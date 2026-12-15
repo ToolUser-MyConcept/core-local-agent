@@ -19,6 +19,7 @@ export interface CoreState {
   voice_hotkey: string;
   budget: Record<string, unknown>;
   retention_text: string;
+  perception?: string;
 }
 
 export interface CoreEvent {

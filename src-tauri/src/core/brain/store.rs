@@ -1123,6 +1123,28 @@ pub fn activity_digest(paths: &Paths, cfg: &Map<String, Value>, days: f64) -> St
     }
 }
 
+/// 最近活动一句话（主 UI 屏幕感知条用）：最新焦点窗口标题，采集暂停/无记录返回空。
+pub fn latest_activity(paths: &Paths, cfg: &Map<String, Value>) -> String {
+    if !collection_enabled(paths, Some(cfg)) {
+        return String::new();
+    }
+    let (rows, _) = read_focus(paths, now_ts() - 86400.0);
+    match rows.last() {
+        Some(r) => {
+            let title = truncate_chars(&r.title.replace('\n', " "), 48);
+            let text = if title.trim().is_empty() {
+                truncate_chars(&r.proc, 48)
+            } else if r.proc.is_empty() {
+                title
+            } else {
+                format!("{} · {}", truncate_chars(&r.proc, 20), title)
+            };
+            policy::redact(&text)
+        }
+        None => String::new(),
+    }
+}
+
 /// 增量活动上下文；返回 (文本, 待提交游标)。模型成功后 commit_cursor。
 pub fn build_context(
     paths: &Paths,
