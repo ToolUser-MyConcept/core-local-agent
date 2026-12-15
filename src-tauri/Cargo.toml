@@ -29,3 +29,8 @@ encoding_rs = "0.8"
 [features]
 default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
+
+# WebView2 空闲回收（TrySuspend/Resume + MemoryUsageTargetLevel）直连 COM
+[target.'cfg(windows)'.dependencies]
+webview2-com = "0.39"
+windows-core = "0.62"

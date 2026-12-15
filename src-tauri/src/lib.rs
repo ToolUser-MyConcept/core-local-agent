@@ -9,6 +9,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -47,6 +48,10 @@ struct ShellState {
     gate: Mutex<Option<ServiceInfo>>,
     approvals: Mutex<Option<Arc<ApprovalRegistry>>>,
     exiting: AtomicBool,
+    /// 已挂起（TrySuspend）的 WebView 窗口 label 集
+    suspended: Mutex<HashSet<String>>,
+    /// 各窗口开始隐藏的时刻（空闲回收宽限计时）
+    hidden_since: Mutex<HashMap<String, Instant>>,
 }
 
 fn repo_root() -> Option<PathBuf> {
@@ -216,6 +221,116 @@ fn current_ui_state(app: &AppHandle) -> UiState {
     }
 }
 
+/// WebView2 空闲回收（用户 2026-12-15 批准第一条）：窗口隐藏满宽限期后
+/// TrySuspend 挂起渲染进程 + MemoryUsageTargetLevel=Low，唤醒显示前
+/// Resume + Normal。页面状态保留在挂起的渲染进程里，聊天/设置不丢；
+/// 代价是唤醒时渲染进程恢复的短暂延迟。审批窗由看守线程恢复后弹出。
+const RECLAIM_GRACE: Duration = Duration::from_secs(8);
+const WEBVIEW_LABELS: [&str; 4] = ["main", "settings", "voice", "approval"];
+
+fn reclaim_log(msg: &str) {
+    let path = home_dir().join(".wbagent").join("webview_reclaim.log");
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "{} {msg}", chrono::Local::now().format("%H:%M:%S%.3f"));
+    }
+}
+
+#[cfg(windows)]
+fn webview_set_suspended(app: &AppHandle, label: &str, suspend: bool) {
+    let Some(win) = app.get_webview_window(label) else { return };
+    let label_owned = label.to_string();
+    let _ = win.with_webview(move |platform| {
+        use webview2_com::Microsoft::Web::WebView2::Win32::{
+            ICoreWebView2_19, ICoreWebView2_3,
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+        };
+        use webview2_com::TrySuspendCompletedHandler;
+        use windows_core::Interface;
+        unsafe {
+            let controller = platform.controller();
+            // TrySuspend 要求控制器 IsVisible=false（Tauri hide 只藏 HWND 不够）
+            if suspend {
+                let _ = controller.SetIsVisible(false);
+            }
+            let Ok(webview) = controller.CoreWebView2() else {
+                reclaim_log(&format!("{label_owned} CoreWebView2 失败"));
+                return;
+            };
+            if let Ok(v19) = webview.cast::<ICoreWebView2_19>() {
+                let level = if suspend {
+                    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+                } else {
+                    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+                };
+                let _ = v19.SetMemoryUsageTargetLevel(level);
+            }
+            if let Ok(v3) = webview.cast::<ICoreWebView2_3>() {
+                if suspend {
+                    let handler = TrySuspendCompletedHandler::create(Box::new(
+                        |_hr, ok| {
+                            reclaim_log(&format!("suspend done ok={}", ok));
+                            Ok(())
+                        },
+                    ));
+                    match v3.TrySuspend(&handler) {
+                        Ok(()) => reclaim_log(&format!("{label_owned} TrySuspend 已发")),
+                        Err(e) => reclaim_log(&format!("{label_owned} TrySuspend 失败 {e}")),
+                    }
+                } else {
+                    let _ = controller.SetIsVisible(true);
+                    match v3.Resume() {
+                        Ok(()) => reclaim_log(&format!("{label_owned} Resume")),
+                        Err(e) => reclaim_log(&format!("{label_owned} Resume 失败 {e}")),
+                    }
+                }
+            }
+        }
+    });
+}
+#[cfg(not(windows))]
+fn webview_set_suspended(_app: &AppHandle, _label: &str, _suspend: bool) {}
+
+/// 显示前恢复（若已挂起）：热键唤醒/审批弹出/show_window 共用。
+fn resume_webview(app: &AppHandle, label: &str) {
+    let state = app.state::<ShellState>();
+    state.hidden_since.lock().unwrap().remove(label);
+    if state.suspended.lock().unwrap().remove(label) {
+        webview_set_suspended(app, label, false);
+    }
+}
+
+/// 空闲回收看守：隐藏满宽限期的窗口挂起；可见却挂起的立即恢复（兜底）。
+fn spawn_webview_reclaimer(app: AppHandle) {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(2));
+        let state = app.state::<ShellState>();
+        if state.exiting.load(Ordering::SeqCst) {
+            return;
+        }
+        for label in WEBVIEW_LABELS {
+            if app.get_webview_window(label).is_none() {
+                continue;
+            }
+            if window_visible(&app, label) {
+                resume_webview(&app, label);
+            } else if !state.suspended.lock().unwrap().contains(label) {
+                let mut since = state.hidden_since.lock().unwrap();
+                let start = *since.entry(label.to_string()).or_insert_with(Instant::now);
+                if start.elapsed() >= RECLAIM_GRACE {
+                    since.remove(label);
+                    drop(since);
+                    state.suspended.lock().unwrap().insert(label.to_string());
+                    webview_set_suspended(&app, label, true);
+                }
+            }
+        }
+    });
+}
+
 fn apply_ui_state(app: &AppHandle, from: UiState, to: UiState) {
     let state = app.state::<ShellState>();
     let info = state.info.lock().unwrap().clone();
@@ -242,6 +357,7 @@ fn apply_ui_state(app: &AppHandle, from: UiState, to: UiState) {
             if let Some(w) = app.get_webview_window("voice") {
                 let _ = w.hide();
             }
+            resume_webview(app, "main");
             if let Some(w) = app.get_webview_window("main") {
                 let _ = w.show();
                 let _ = w.set_focus();
@@ -254,6 +370,7 @@ fn apply_ui_state(app: &AppHandle, from: UiState, to: UiState) {
             if let Some(w) = app.get_webview_window("settings") {
                 let _ = w.hide();
             }
+            resume_webview(app, "voice");
             if let Some(w) = app.get_webview_window("voice") {
                 let _ = w.show();
                 let _ = w.set_focus();
@@ -347,6 +464,7 @@ fn approval_decide(state: State<ShellState>, id: String, approved: bool) -> bool
 
 #[tauri::command]
 fn show_window(app: AppHandle, label: String) {
+    resume_webview(&app, &label);
     if let Some(win) = app.get_webview_window(&label) {
         let _ = win.show();
         let _ = win.set_focus();
@@ -602,6 +720,7 @@ fn spawn_approval_watcher(app: AppHandle, approvals: Arc<ApprovalRegistry>) {
         let main_visible = window_visible(&app, "main");
         let approval_visible = window_visible(&app, "approval");
         if pending && !main_visible && !approval_visible {
+            resume_webview(&app, "approval");
             if let Some(w) = app.get_webview_window("approval") {
                 let _ = w.show();
                 let _ = w.set_focus();
@@ -712,6 +831,7 @@ pub fn run() {
                 Err(e) => eprintln!("[core] {e}"),
             }
             spawn_watchdog(handle.clone(), gate_info);
+            spawn_webview_reclaimer(handle.clone());
             let space_key = Shortcut::new(
                 Some(Modifiers::CONTROL | Modifiers::ALT),
                 Code::Space,
