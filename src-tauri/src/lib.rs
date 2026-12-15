@@ -311,7 +311,8 @@ fn spawn_watchdog(app: AppHandle, gate_info: Option<ServiceInfo>) {
         let mut wd = Watchdog::new();
         wd.note_launched(Instant::now());
         let heartbeat = home_dir().join(".wbagent").join("service_heartbeat.json");
-        let exit_flag = home_dir().join(".wbagent").join("user_exit.flag");
+        // 注意：不用 v1 的 user_exit.flag——那是旧版退出标记，
+        // v2 主动退出走 exiting 原子标记，避免停 v1 时误挡看门狗。
         loop {
             std::thread::sleep(Duration::from_secs(2));
             let state = app.state::<ShellState>();
@@ -333,7 +334,7 @@ fn spawn_watchdog(app: AppHandle, gate_info: Option<ServiceInfo>) {
                 .and_then(|m| m.modified())
                 .ok()
                 .and_then(|t| t.elapsed().ok());
-            let user_exit = exit_flag.exists();
+            let user_exit = false;
             match wd.tick(Instant::now(), alive, heartbeat_age, user_exit) {
                 WatchAction::None | WatchAction::Backoff => {}
                 action => {
