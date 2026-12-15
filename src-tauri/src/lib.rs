@@ -309,7 +309,7 @@ pub fn run() {
             if let Some(mut child) = state.child.lock().unwrap().take() {
                 let _ = child.kill();
                 let _ = child.wait();
-            }
+            };
         }
     });
 }
