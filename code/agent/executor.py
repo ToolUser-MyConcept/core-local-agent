@@ -159,6 +159,20 @@ def run_command(cmd, cfg, approve=None, timeout=None):
     if why:
         audit("run_command", cmd, cfg.get("permission_mode"), "hard-denied:" + why)
         return "硬拦截：%s。这类操作任何档位都不执行。" % why
+    # 第三阶段：Rust 执行引擎统一执行（门控在 Rust 内，PowerShell 受控通道）
+    try:
+        _timeout = int(timeout or cfg.get("command_timeout", 60))
+    except (TypeError, ValueError):
+        _timeout = 60
+    _timeout = max(5, min(_timeout, 600))
+    rust = rust_gate.exec_call("/exec/command",
+                               {"command": cmd, "timeout": _timeout},
+                               timeout=_timeout + 320)
+    if rust is not None:
+        if not rust.get("ok"):
+            return rust.get("error") or "已被 Rust 核心拒绝。"
+        return "exit=%s\n%s" % (rust.get("exit_code", "?"),
+                                 str(rust.get("output") or "（无输出）")[:MAX_OUTPUT])
     ok, msg = _gate(cfg, approve, "运行命令", cmd)
     if not ok:
         return msg
@@ -243,6 +257,16 @@ def write_file(path, content, cfg, approve=None, append=False):
     detail = "%s文件: %s（%d 字符）%s" % (
         "追加" if append else "写入", path, len(str(content)),
         "" if inside else "\n注意：不在默认可写范围 %s 内" % "、".join(roots))
+    # 第三阶段：Rust 执行引擎统一写文件（门控在 Rust 内）
+    rust = rust_gate.exec_call("/exec/file/write",
+                               {"path": path, "content": str(content),
+                                "append": bool(append), "detail": detail})
+    if rust is not None:
+        if not rust.get("ok"):
+            return rust.get("error") or "已被 Rust 核心拒绝。"
+        return "已%s %s（%d 字符）" % ("追加" if append else "写入",
+                                       rust.get("path") or path,
+                                       rust.get("chars", len(str(content))))
     ok, msg = _gate(cfg, approve, "写文件", detail, path=path,
                     check_kind="write")
     if not ok:

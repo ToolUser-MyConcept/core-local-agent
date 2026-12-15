@@ -100,6 +100,26 @@ def list_dir(path):
         executor.audit("list_dir", path, _cfg().get("permission_mode"),
                        "hard-denied:" + why)
         return "硬拦截：%s，不允许列目录。" % why
+    # 第三阶段：Rust 执行引擎列目录
+    rust = rust_gate.exec_call("/exec/file/list", {"path": path}, timeout=30)
+    if rust is not None:
+        if not rust.get("ok"):
+            return rust.get("error") or "无法读取目录"
+        entries = rust.get("entries") or []
+        lines = ["目录: %s（%s %d 项）" % (
+            path, "已扫描" if rust.get("truncated") else "共",
+            rust.get("total_scanned", len(entries)))]
+        for e in entries[:MAX_LIST]:
+            if e.get("is_dir"):
+                lines.append("  [目录]  %s" % e.get("name"))
+            else:
+                mt = e.get("mtime") or 0
+                when = (datetime.datetime.fromtimestamp(mt).strftime("%Y-%m-%d %H:%M")
+                        if mt else "----")
+                lines.append("  %10d B  %s  %s" % (e.get("size") or 0, when, e.get("name")))
+        if len(entries) > MAX_LIST:
+            lines.append("  ...（还有 %d 项未列出）" % (len(entries) - MAX_LIST))
+        return "\n".join(lines)
     if not os.path.isdir(path):
         return "不是目录或不存在: %s" % path
     names = []
@@ -146,6 +166,16 @@ def read_file(path, max_chars=MAX_READ_CHARS):
                        "hard-denied:" + why)
         return "硬拦截：%s，不允许读取。" % why
     max_chars = _clamp_int(max_chars, MAX_READ_CHARS, 1, MAX_READ_CHARS)
+    # 第三阶段：Rust 执行引擎读文件
+    rust = rust_gate.exec_call("/exec/file/read",
+                               {"path": path, "max_chars": max_chars}, timeout=30)
+    if rust is not None:
+        if not rust.get("ok"):
+            return rust.get("error") or "无法读取"
+        text = str(rust.get("text") or "")
+        if rust.get("truncated"):
+            text += "\n...（已截断，单次上限 %d 字符）" % max_chars
+        return text
     if not os.path.isfile(path):
         return "不是文件或不存在: %s" % path
     if not _is_text(path):
@@ -167,13 +197,30 @@ def search_files(root, pattern, limit=100):
         executor.audit("search_files", root, _cfg().get("permission_mode"),
                        "hard-denied:" + why)
         return "硬拦截：%s，不允许搜索。" % why
-    if not os.path.isdir(root):
-        return "不是目录或不存在: %s" % root
     pattern = str(pattern or "")
     if (not pattern or len(pattern) > MAX_PATTERN_CHARS
             or "/" in pattern or "\\" in pattern or ".." in pattern):
         return "搜索失败: 模式不合法（只允许文件名通配，不带路径）"
     limit = _clamp_int(limit, 100, 1, MAX_SEARCH_HITS)
+    # 第三阶段：Rust 执行引擎搜索
+    rust = rust_gate.exec_call("/exec/file/search",
+                               {"root": root, "pattern": pattern, "limit": limit},
+                               timeout=30)
+    if rust is not None:
+        if not rust.get("ok"):
+            return rust.get("error") or "搜索失败"
+        hits = rust.get("hits") or []
+        lines = ["在 %s 下匹配 %s：%d 个（扫描 %d 项%s）" % (
+            root, pattern, len(hits), rust.get("scanned", 0),
+            "，已达上限" if rust.get("truncated") else "")]
+        for h in hits[:limit]:
+            mt = h.get("mtime") or 0
+            when = (datetime.datetime.fromtimestamp(mt).strftime("%Y-%m-%d %H:%M")
+                    if mt else "----")
+            lines.append("  %s  %10d B  %s" % (when, h.get("size") or 0, h.get("path")))
+        return "\n".join(lines)
+    if not os.path.isdir(root):
+        return "不是目录或不存在: %s" % root
     import fnmatch
     import time as _time
     hits = []

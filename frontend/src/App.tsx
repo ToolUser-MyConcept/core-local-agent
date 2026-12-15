@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   api,
+  autostartSet,
+  autostartStatus,
   hideSelf,
   initApi,
   quitApp,
@@ -297,6 +299,10 @@ function Settings() {
   const [verifying, setVerifying] = useState(false);
   const [cands, setCands] = useState<Candidate[]>([]);
   const [modelInput, setModelInput] = useState("");
+  const [autostart, setAutostart] = useState<boolean | null>(null);
+  useEffect(() => {
+    autostartStatus().then(setAutostart).catch(() => setAutostart(null));
+  }, []);
 
   const loadCands = useCallback(() => {
     api.candidates().then((r) => setCands(r.candidates)).catch(() => {});
@@ -493,6 +499,27 @@ function Settings() {
         >
           {t("delete_activity", lang)}
         </button>
+      </section>
+
+      <section className="card">
+        <h2>{t("autostart", lang)}</h2>
+        <label className="switch-row">
+          <span>{t("autostart_sw", lang)}</span>
+          <input
+            type="checkbox"
+            checked={autostart === true}
+            disabled={autostart === null}
+            onChange={async (e) => {
+              const want = e.target.checked;
+              try {
+                setAutostart(await autostartSet(want));
+              } catch {
+                setAutostart(!want);
+              }
+            }}
+          />
+        </label>
+        <p className="note">{t("autostart_note", lang)}</p>
       </section>
 
       <button className="quit" onClick={quitApp}>

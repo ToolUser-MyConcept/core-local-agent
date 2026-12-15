@@ -19,6 +19,7 @@ import urllib.request
 import budget
 import config
 import executor
+import rust_gate
 import llm
 
 INTERACTIONS_URL = "https://generativelanguage.googleapis.com/v1/interactions"
@@ -197,8 +198,28 @@ MAX_SHOT_WIDTH = 1280          # P2：截图宽度硬上限
 MAX_SHOT_BYTES = 2_500_000     # P2：截图 PNG 字节硬上限
 
 
-def screenshot_png(width=SHOT_WIDTH):
-    """全屏截图 -> (png_bytes, (phys_w, phys_h))。截图瞬间隐藏提示层。"""
+def screenshot_png(width=SHOT_WIDTH, purpose="look", detail=""):
+    """全屏截图 -> (png_bytes, (phys_w, phys_h))。截图瞬间隐藏提示层。
+    第三阶段：Rust 执行引擎截图（look 需审批，takeover 已在接管开始确认）。"""
+    try:
+        _w = int(width)
+    except (TypeError, ValueError):
+        _w = SHOT_WIDTH
+    _w = max(320, min(_w, MAX_SHOT_WIDTH))
+    if S.active:
+        S.hide_overlay = True
+        time.sleep(0.12)
+    try:
+        rust = rust_gate.exec_call(
+            "/exec/screenshot",
+            {"width": _w, "purpose": purpose, "detail": detail}, timeout=320)
+    finally:
+        S.hide_overlay = False
+    if rust is not None:
+        if not rust.get("ok"):
+            raise RuntimeError(rust.get("error") or "截图被 Rust 核心拒绝")
+        return (base64.b64decode(rust["png_base64"]),
+                (rust.get("phys_width") or 0, rust.get("phys_height") or 0))
     from PIL import ImageGrab
     try:
         width = int(width)
@@ -225,8 +246,8 @@ def screenshot_png(width=SHOT_WIDTH):
                           max(1, int(img.size[1] * 0.75))))
 
 
-def _shot_b64():
-    png, phys = screenshot_png()
+def _shot_b64(purpose="takeover"):
+    png, phys = screenshot_png(purpose=purpose)
     return base64.b64encode(png).decode("ascii"), phys
 
 
@@ -404,6 +425,13 @@ def _describe(name, a):
 
 
 def _execute(name, a):
+    # 第三阶段：Rust 执行引擎合成输入（聊天档在 Rust 拒绝）
+    rust = rust_gate.exec_call("/exec/input", {"action": name, "args": a},
+                               timeout=60)
+    if rust is not None:
+        if not rust.get("ok"):
+            raise ValueError(rust.get("error") or "动作被 Rust 核心拒绝")
+        return
     if name == "click":
         _click(a["x"], a["y"])
     elif name == "double_click":
@@ -685,7 +713,7 @@ def look_at_screen(question, cfg, approve=None):
     if mode == "chat":
         executor.audit("screenshot", "look", mode, "denied-chat")
         return "当前是「仅聊天」档，不截屏、不上传截图。"
-    if mode == "approve":
+    if mode == "approve" and not rust_gate.enabled():
         if approve is None:
             executor.audit("screenshot", "look", mode, "denied-no-ui")
             return "当前是「需审批」档，但没有可用的确认界面，已拒绝截图。"
@@ -694,7 +722,13 @@ def look_at_screen(question, cfg, approve=None):
             executor.audit("screenshot", "look", mode, "rejected")
             return "用户拒绝了这次截图。不要重试，向用户说明。"
         executor.audit("screenshot", "look", mode, "approved")
-    b64, phys = _shot_b64()
+    try:
+        png, phys = screenshot_png(
+            purpose="look",
+            detail="问题: %s" % (question or "描述当前屏幕"))
+    except RuntimeError as e:
+        return str(e)
+    b64 = base64.b64encode(png).decode("ascii")
     executor.audit("screenshot", "look %sx%s q=%s" % (phys[0], phys[1], question),
                    mode, "done")
     base = (cfg.get("base_url") or "").rstrip("/")

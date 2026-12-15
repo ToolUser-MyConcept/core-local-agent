@@ -53,6 +53,12 @@ const STRINGS: Record<string, Record<Lang, string>> = {
   delete_activity: { zh: "删除最近活动记录", en: "Delete recent activity" },
   deleted: { zh: "已删除 %d 项", en: "Deleted %d item(s)" },
   quit: { zh: "退出主机智能体", en: "Quit Core" },
+  autostart: { zh: "开机自启", en: "Start on boot" },
+  autostart_note: {
+    zh: "登录 Windows 后自动启动主机智能体",
+    en: "Start Core automatically after signing in to Windows",
+  },
+  autostart_sw: { zh: "开机自动启动", en: "Start on sign-in" },
   approve_title: { zh: "主机智能体请求执行", en: "Core requests to execute" },
   approve_yes: { zh: "同意执行", en: "Approve" },
   approve_no: { zh: "拒绝", en: "Reject" },

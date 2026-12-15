@@ -181,3 +181,12 @@ export async function quitApp(): Promise<void> {
     /* 浏览器调试无进程可退 */
   }
 }
+
+/** 开机自启（第三阶段：Rust 核心管注册表 Run 键）。 */
+export async function autostartStatus(): Promise<boolean> {
+  return await invoke<boolean>("autostart_status");
+}
+
+export async function autostartSet(on: boolean): Promise<boolean> {
+  return await invoke<boolean>("autostart_set", { on });
+}

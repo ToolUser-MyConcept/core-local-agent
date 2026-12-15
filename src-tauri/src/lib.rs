@@ -56,6 +56,8 @@ fn repo_root() -> Option<PathBuf> {
         let mut dir = exe.parent().map(|p| p.to_path_buf());
         for _ in 0..5 {
             if let Some(d) = dir {
+                // NSIS 安装版：资源在 exe 同级 resources/ 下（第三阶段）
+                candidates.push(d.join("resources"));
                 candidates.push(d.clone());
                 dir = d.parent().map(|p| p.to_path_buf());
             }

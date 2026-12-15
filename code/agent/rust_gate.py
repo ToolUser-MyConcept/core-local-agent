@@ -117,3 +117,25 @@ def scheduler_release(lease):
         _post("/scheduler/release", {"lease": lease}, timeout=5)
     except Exception:
         pass
+
+
+# ---------------------------------------------------------------- 第三阶段执行层
+def exec_call(route, body, timeout=320):
+    """Rust 执行引擎调用。未启用返回 None（走 Python 旧执行层）；
+    已启用但不可达/被拒返回 {"ok": False, "error": ...}，绝不静默放行。"""
+    if not enabled():
+        return None
+    import urllib.error
+    try:
+        return _post(route, body, timeout=timeout)
+    except urllib.error.HTTPError as e:
+        try:
+            data = json.loads(e.read().decode("utf-8") or "{}")
+        except Exception:
+            data = {}
+        data.setdefault("ok", False)
+        data.setdefault("error", "Rust 执行层拒绝（HTTP %s）" % e.code)
+        return data
+    except Exception as e:
+        return {"ok": False,
+                "error": "Rust 核心执行层不可达，已拒绝执行（%s）。" % type(e).__name__}
