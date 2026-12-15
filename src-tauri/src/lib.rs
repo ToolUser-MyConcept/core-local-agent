@@ -50,8 +50,6 @@ fn repo_root() -> Option<PathBuf> {
     if let Ok(home) = std::env::var("CORE_HOME") {
         candidates.push(PathBuf::from(home));
     }
-    // 开发期：src-tauri 的上一级即仓库根
-    candidates.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".."));
     if let Ok(exe) = std::env::current_exe() {
         let mut dir = exe.parent().map(|p| p.to_path_buf());
         for _ in 0..5 {
@@ -63,6 +61,9 @@ fn repo_root() -> Option<PathBuf> {
             }
         }
     }
+    // 开发期兜底：src-tauri 的上一级即仓库根。必须排在 exe 同级之后，
+    // 否则安装版在有源码树的机器上会误用源码目录的数据（soul/记忆/模型）。
+    candidates.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".."));
     if let Ok(cwd) = std::env::current_dir() {
         candidates.push(cwd);
     }
