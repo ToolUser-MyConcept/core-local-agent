@@ -1292,6 +1292,7 @@ fn ps_single_quoted(value: &str) -> String {
 
 fn build_screenshot_script(target_width: u32, temp_path: &str) -> String {
     let template = r#"$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
 Add-Type -AssemblyName System.Drawing
 Add-Type -AssemblyName System.Windows.Forms
 $vs = [System.Windows.Forms.SystemInformation]::VirtualScreen
@@ -1328,7 +1329,7 @@ try {
     $g1.Dispose()
     $full.Dispose()
 }
-Write-Output ('{"width":{0},"height":{1},"phys_width":{2},"phys_height":{3}}' -f $outW, $outH, $physW, $physH)
+Write-Output ('{{"width":{0},"height":{1},"phys_width":{2},"phys_height":{3}}}' -f $outW, $outH, $physW, $physH)
 "#;
     template
         .replace("__TARGET_WIDTH__", &target_width.to_string())
@@ -1371,7 +1372,14 @@ fn capture_screenshot_once(target_width: u32) -> Result<Screenshot, String> {
     let script = build_screenshot_script(target_width, &temp_text);
     let encoded = utf16le_base64(&script);
     let mut cmd = Command::new("powershell.exe");
-    cmd.args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded]);
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-OutputFormat",
+        "Text",
+        "-EncodedCommand",
+        &encoded,
+    ]);
     configure_no_window(&mut cmd);
     let proc = match run_process(cmd, Duration::from_secs(30)) {
         Ok(proc) => proc,
@@ -2066,6 +2074,10 @@ mod tests {
         assert!(script.contains("System.Drawing"));
         assert!(script.contains("$targetW = 800"));
         assert!(script.contains(r"C:\Temp\shot''s.png"));
+        // -f 格式串的字面花括号必须双写，否则 PowerShell 抛
+        // FormatException 使已存盘的截图也报 500（2026-12-15 真机根因）。
+        assert!(script.contains(r#"('{{"width":{0}"#));
+        assert!(script.contains("$ProgressPreference = 'SilentlyContinue'"));
         assert_eq!(
             parse_screenshot_dims(
                 r#"{"width":800,"height":600,"phys_width":1920,"phys_height":1080}"#
