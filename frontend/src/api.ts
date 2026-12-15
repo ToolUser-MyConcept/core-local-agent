@@ -186,8 +186,8 @@ export const api = {
     ),
   deleteActivity: () =>
     call<{ ok: boolean; removed: number }>("POST", "/activity/delete", {}),
-  voiceStart: () => call<CoreState>("POST", "/voice/start", {}),
-  voiceStop: () => call<CoreState>("POST", "/voice/stop", {}),
+  voiceStart: () => call<CoreState>("POST", "/voice/start", { source: "frontend" }),
+  voiceStop: () => call<CoreState>("POST", "/voice/stop", { source: "frontend" }),
 };
 
 /** Tauri 窗口控制（浏览器调试时静默跳过）。 */

@@ -507,7 +507,7 @@ impl BrainService {
     }
 
     // ------------------------------------------------------------ 语音桥
-    fn voice_proxy(&self, start: bool) -> Value {
+    fn voice_proxy(&self, start: bool, body: &Value) -> Value {
         let path = if start { "/voice/start" } else { "/voice/stop" };
         match self.voice_bridge() {
             Some(bridge) => {
@@ -516,11 +516,17 @@ impl BrainService {
                     ("X-Core-Token".to_string(), bridge.token.clone()),
                 ];
                 let url = format!("http://127.0.0.1:{}{path}", bridge.port);
+                // 来源白名单透传给 Python 桥落日志（hotkey/frontend/api）
+                let source = match body["source"].as_str() {
+                    Some(s @ ("hotkey" | "frontend" | "api")) => s,
+                    _ => "unknown",
+                };
+                let payload = json!({"source": source}).to_string();
                 match llm::http_request(
                     "POST",
                     &url,
                     &headers,
-                    Some(b"{}"),
+                    Some(payload.as_bytes()),
                     15,
                     Some(false),
                     256 * 1024,
@@ -688,8 +694,8 @@ impl BrainService {
                 let removed = store::delete_recent_activity(&self.paths);
                 (200, json!({"ok": true, "removed": removed.len()}))
             }
-            ("POST", "/voice/start") => (200, self.voice_proxy(true)),
-            ("POST", "/voice/stop") => (200, self.voice_proxy(false)),
+            ("POST", "/voice/start") => (200, self.voice_proxy(true, body)),
+            ("POST", "/voice/stop") => (200, self.voice_proxy(false, body)),
             ("POST", "/internal/voice/event") => {
                 (200, self.internal_voice_event(body))
             }

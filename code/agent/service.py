@@ -21,6 +21,7 @@ Rust 脑子接管面板接口后，本服务由 Tauri 壳拉起作语音/接管�
 随就绪行一并打印（仅供本机开发，Tauri 壳会预先注入）。
 """
 import argparse
+import datetime
 import json
 import os
 import secrets
@@ -49,6 +50,23 @@ APPROVAL_TIMEOUT = 300          # 秒；超时自动拒绝
 MAX_BODY = 64 * 1024            # 请求体硬上限
 MAX_TEXT = 8000                 # 单条聊天输入上限（与工具参数上限一致）
 EVENT_KEEP = 500                # 事件环保留条数
+VOICE_LOG_PATH = os.path.join(config.AGENT_DIR, "voice.log")
+VOICE_SOURCES = ("hotkey", "frontend", "api", "unknown")
+
+
+def _voice_log(msg):
+    """语音启停来源日志：与 voicemode 共用 voice.log，便于追误触发。"""
+    try:
+        os.makedirs(os.path.dirname(VOICE_LOG_PATH), exist_ok=True)
+        with open(VOICE_LOG_PATH, "a", encoding="utf-8") as f:
+            f.write("%s %s\n" % (datetime.datetime.now().strftime(
+                "%Y-%m-%d %H:%M:%S"), msg))
+    except Exception:
+        pass
+
+
+def _voice_source(source):
+    return source if source in VOICE_SOURCES else "unknown"
 
 # 设置页可改字段白名单：类型与取值域写死，前端传什么都不越界。
 SETTING_RULES = {
@@ -286,7 +304,9 @@ class CoreService:
         return {"ok": True, "state": self.public_state()}
 
     # ------------------------------------------------------------ 语音
-    def voice_start(self):
+    def voice_start(self, source="unknown"):
+        _voice_log("voice_start requested source=%s state=%s"
+                   % (_voice_source(source), self.voice_state))
         if self._voice is not None and self.voice_state != "off":
             return self.public_state()
         # 设置/换 key 已迁 Rust 写配置：语音启动前重读，避免旧配置
@@ -302,7 +322,9 @@ class CoreService:
         engine.start()
         return self.public_state()
 
-    def voice_stop(self):
+    def voice_stop(self, source="unknown"):
+        _voice_log("voice_stop requested source=%s state=%s"
+                   % (_voice_source(source), self.voice_state))
         if self._voice is not None:
             try:
                 self._voice.stop()
@@ -539,9 +561,9 @@ def make_handler(service, token):
                         result = "接管失败: %s: %s" % (type(e).__name__, e)
                     return self._send(200, {"result": str(result)})
                 if path == "/voice/start":
-                    return self._send(200, service.voice_start())
+                    return self._send(200, service.voice_start(body.get("source", "api")))
                 if path == "/voice/stop":
-                    return self._send(200, service.voice_stop())
+                    return self._send(200, service.voice_stop(body.get("source", "api")))
                 return self._send(404, {"error": "not found"})
             except ValueError as e:
                 return self._send(400, {"error": str(e)[:300]})

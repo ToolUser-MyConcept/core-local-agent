@@ -70,6 +70,7 @@ const STRINGS: Record<string, Record<Lang, string>> = {
   approve_title: { zh: "主机智能体请求执行", en: "Core requests to execute" },
   approve_yes: { zh: "同意执行", en: "Approve" },
   approve_no: { zh: "拒绝", en: "Reject" },
+  approve_none: { zh: "没有待确认的请求", en: "No pending requests" },
   input_hint: { zh: "Enter 发送 · Ctrl+Alt+V 语音 · Ctrl+Alt+Space 收起", en: "Enter send · Ctrl+Alt+V voice · Ctrl+Alt+Space hide" },
   send: { zh: "发送", en: "Send" },
   thinking: { zh: "思考中…", en: "Thinking…" },

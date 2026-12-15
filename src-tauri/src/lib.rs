@@ -155,15 +155,16 @@ fn spawn_service(gate: Option<&ServiceInfo>) -> Result<(ServiceInfo, Child), Str
 }
 
 /// 给 Rust 脑子服务发一个简单 POST（语音开关经脑子代理到 Python 桥）。
+/// body 带 source=hotkey：语音启停来源落 voice.log，误触发可追溯。
 fn service_post(info: &ServiceInfo, path: &str) {
-    if let Ok(mut stream) =
-        TcpStream::connect(("127.0.0.1", info.port))
-    {
+    if let Ok(mut stream) = TcpStream::connect(("127.0.0.1", info.port)) {
         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let body = "{\"source\":\"hotkey\"}";
         let req = format!(
             "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\
-             Content-Type: application/json\r\nContent-Length: 2\r\n\
-             X-Core-Token: {}\r\nConnection: close\r\n\r\n{{}}",
+             Content-Type: application/json\r\nContent-Length: {}\r\n\
+             X-Core-Token: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len(),
             info.token
         );
         let _ = stream.write_all(req.as_bytes());
@@ -587,6 +588,28 @@ fn spawn_watchdog(app: AppHandle, gate_info: Option<ServiceInfo>) {
     });
 }
 
+
+/// 审批请求窗看守：有待审批且面板没露面（收起/语音圆窗）时唤出
+/// 独立请求窗；审批清零后收起。面板可见时用面板内弹窗，不重复弹。
+fn spawn_approval_watcher(app: AppHandle, approvals: Arc<ApprovalRegistry>) {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_millis(400));
+        let pending = !approvals.pending().is_empty();
+        let main_visible = window_visible(&app, "main");
+        let approval_visible = window_visible(&app, "approval");
+        if pending && !main_visible && !approval_visible {
+            if let Some(w) = app.get_webview_window("approval") {
+                let _ = w.show();
+                let _ = w.set_focus();
+            }
+        } else if !pending && approval_visible {
+            if let Some(w) = app.get_webview_window("approval") {
+                let _ = w.hide();
+            }
+        }
+    });
+}
+
 pub fn run() {
     // 开机自启命令行入口（安装脚本/真机核验用，不起窗口）
     let args: Vec<String> = std::env::args().collect();
@@ -664,6 +687,9 @@ pub fn run() {
                     Some(gi.clone());
                 *handle.state::<ShellState>().info.lock().unwrap() =
                     Some(gi.clone());
+            }
+            if let Some(ap) = &approvals {
+                spawn_approval_watcher(handle.clone(), ap.clone());
             }
             *handle.state::<ShellState>().approvals.lock().unwrap() = approvals;
             *handle.state::<ShellState>().brain.lock().unwrap() = brain;

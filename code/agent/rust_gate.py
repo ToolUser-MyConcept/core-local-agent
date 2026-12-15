@@ -32,7 +32,8 @@ def _post(path, body, timeout=320):
 
 
 def decide(kind, action="", title="", detail="", command="", path="",
-           url="", args_text="", tool="", check=""):
+           url="", args_text="", tool="", check="", timeout_secs=0,
+           http_timeout=320):
     """返回 Rust 决策 dict；未启用返回 None；不可达抛异常（调用方拒绝）。"""
     if not enabled():
         return None
@@ -40,7 +41,8 @@ def decide(kind, action="", title="", detail="", command="", path="",
         "kind": kind, "action": action, "title": title, "detail": detail,
         "command": command, "path": path, "url": url,
         "args_text": args_text, "tool": tool, "check": check,
-    })
+        "timeout_secs": timeout_secs,
+    }, timeout=http_timeout)
 
 
 def check(check_kind, action="", command="", path="", url="", args_text=""):
@@ -139,3 +141,18 @@ def exec_call(route, body, timeout=320):
     except Exception as e:
         return {"ok": False,
                 "error": "Rust 核心执行层不可达，已拒绝执行（%s）。" % type(e).__name__}
+
+
+def confirm_always(title, detail, timeout_secs=30):
+    """无条件弹窗确认（任何权限档都弹，含完全权限）；拒绝/超时/门控
+    不可用一律 False。系统音量调整专用：用户 2026-12-15 规则。"""
+    if not enabled():
+        return False
+    try:
+        d = decide("confirm_always", action="adjust_system_volume",
+                   title=title, detail=detail,
+                   timeout_secs=timeout_secs,
+                   http_timeout=timeout_secs + 10)
+    except Exception:
+        return False
+    return bool(d.get("allowed"))

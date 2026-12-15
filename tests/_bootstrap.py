@@ -58,10 +58,12 @@ def isolate(tmpdir):
     import candidates
     import executor
     import privacy
+    import service as _service
     tmp = pathlib.Path(tmpdir)
     executor.AUDIT_PATH = str(tmp / "audit.log")
     budget.STATE_PATH = str(tmp / "budget.json")
     candidates.CANDIDATE_DIR = str(tmp / "待审核")
     candidates.CANDIDATE_PATH = str(tmp / "待审核" / "candidates.jsonl")
     privacy.PAUSE_FILE = str(tmp / "collection_paused")
+    _service.VOICE_LOG_PATH = str(tmp / "voice.log")
     return tmp

@@ -744,6 +744,60 @@ function VoiceWindow() {
   );
 }
 
+
+/* ---------------------------------------------------------- 审批请求窗
+   独立悬浮窗：面板收起/语音圆窗状态下有待审批（如调整系统音量）
+   时由 Rust 壳唤出；同意才执行，拒绝/超时不动。 */
+function ApprovalWindow() {
+  const { state } = useCoreState();
+  const lang: Lang = state?.language ?? "zh";
+  const [approval, setApproval] = useState<Approval | null>(null);
+  useEffect(() => {
+    let alive = true;
+    const tick = async () => {
+      const pending = await api.gatePending().catch(() => []);
+      if (!alive) return;
+      setApproval(
+        pending.length > 0
+          ? { id: pending[0].id, title: pending[0].title, detail: pending[0].detail }
+          : null,
+      );
+    };
+    const timer = setInterval(tick, 500);
+    tick();
+    return () => {
+      alive = false;
+      clearInterval(timer);
+    };
+  }, []);
+  const decide = async (approved: boolean) => {
+    if (!approval) return;
+    const id = approval.id;
+    setApproval(null);
+    await api.approve(id, approved).catch(() => {});
+    await hideSelf();
+  };
+  return (
+    <div className="approval-window" data-tauri-drag-region>
+      {approval ? (
+        <>
+          <h3>{t("approve_title", lang)}</h3>
+          <p className="approval-title">{approval.title}</p>
+          <pre>{approval.detail}</pre>
+          <div className="approval-actions">
+            <button onClick={() => decide(false)}>{t("approve_no", lang)}</button>
+            <button className="primary" onClick={() => decide(true)}>
+              {t("approve_yes", lang)}
+            </button>
+          </div>
+        </>
+      ) : (
+        <p className="note">{t("approve_none", lang)}</p>
+      )}
+    </div>
+  );
+}
+
 /** 渲染崩溃兜底：给重载入口，永不整窗空白（2026-12-15 面板空白教训）。 */
 class ErrorBoundary extends Component<
   { children: ReactNode },
@@ -777,6 +831,8 @@ export default function App() {
   }, []);
   const page = route.startsWith("#/settings") ? (
     <Settings />
+  ) : route.startsWith("#/approval") ? (
+    <ApprovalWindow />
   ) : route.startsWith("#/voice") ? (
     <VoiceWindow />
   ) : (

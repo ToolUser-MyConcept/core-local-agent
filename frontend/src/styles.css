@@ -238,3 +238,17 @@ input:focus, textarea:focus { border-color: #7fc4ff; }
 }
 .voice-drag { cursor: grab; }
 .voice-drag:active { cursor: grabbing; }
+
+/* 独立审批请求窗（语音/收起状态下唤出，如调整系统音量） */
+.approval-window {
+  height: 100%; padding: 18px; border-radius: 14px;
+  background: rgba(43, 43, 52, 0.96);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  display: flex; flex-direction: column; gap: 8px;
+}
+.approval-window h3 { margin: 0; }
+.approval-window pre {
+  flex: 1; overflow: auto; padding: 10px; border-radius: 8px;
+  background: rgba(0, 0, 0, 0.4); font-size: 12.5px;
+  white-space: pre-wrap; word-break: break-all; user-select: text;
+}

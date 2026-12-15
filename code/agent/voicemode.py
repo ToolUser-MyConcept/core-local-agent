@@ -116,7 +116,12 @@ class VoiceEngine:
        on_error(msg)
     """
 
-    def __init__(self, on_utterance, on_state=None, on_level=None, on_error=None):
+    def __init__(self, on_utterance, on_state=None, on_level=None,
+                 on_error=None, volume_approver=None):
+        # volume_approver(title, detail)->bool：调系统音量前必须经用户
+        # 弹窗同意（2026-12-15 用户规则）；None 时走 Rust 门控
+        # confirm_always，门控不可用即拒绝，绝不擅自碰音量。
+        self._volume_approver = volume_approver
         self.on_utterance = on_utterance
         self.on_state = on_state or (lambda s: None)
         self.on_level = on_level or (lambda v: None)
@@ -138,6 +143,8 @@ class VoiceEngine:
         self._barge_armed = False
         self._echo_rms = 0.0
         self._gain = 1.0
+        self._generation = 0
+        self._volume_thread = None
 
     # ------------------------------------------------------------ 模型
     def _load(self):
@@ -189,14 +196,54 @@ class VoiceEngine:
             return True, ""
         if not models_ready():
             return False, "本机语音模型还没下载完"
+        state = {}
         try:
-            _vlog("start ensure_audio=%s" % ensure_audio())
+            state = audio_state()
+            _vlog("start audio_state=%s (read-only until user approves)"
+                  % state)
         except Exception as e:
-            _vlog("start ensure_audio error %r" % e)
+            _vlog("start audio_state error %r" % e)
         self._stop.clear()
         self.active = True
-        threading.Thread(target=self._run, daemon=True, name="voice-mode").start()
+        self._generation += 1
+        generation = self._generation
+        threading.Thread(target=self._run, daemon=True,
+                         name="voice-mode").start()
+        plan = volume_adjustment_plan(state)
+        if plan:
+            self._volume_thread = threading.Thread(
+                target=self._request_volume_adjustment,
+                args=(state, plan, generation), daemon=True,
+                name="voice-volume-approval")
+            self._volume_thread.start()
         return True, ""
+
+    def _request_volume_adjustment(self, state, plan, generation):
+        """静音/音量过低时弹请求窗；同意才调，拒绝/超时/已退出不动。"""
+        detail = volume_request_detail(state, plan)
+        _vlog("volume adjustment approval requested plan=%s" % plan)
+        try:
+            if self._volume_approver is not None:
+                approved = bool(self._volume_approver(
+                    "请求调整系统音量", detail))
+            else:
+                import rust_gate
+                approved = rust_gate.confirm_always(
+                    "请求调整系统音量", detail, timeout_secs=30)
+        except Exception as e:
+            _vlog("volume adjustment approval error %r; untouched" % e)
+            return
+        if not approved:
+            _vlog("volume adjustment rejected/timeout; system volume untouched")
+            return
+        if not self.active or generation != self._generation:
+            _vlog("volume adjustment approved after voice exit; skipped")
+            return
+        try:
+            after = adjust_audio(plan)
+            _vlog("volume adjustment approved and applied after=%s" % after)
+        except Exception as e:
+            _vlog("volume adjustment apply error %r" % e)
 
     def stop(self):
         _vlog("stop")
@@ -522,9 +569,49 @@ def split_sentences(text, max_len=60):
     return out
 
 
-def ensure_audio():
-    """进入语音模式前确保麦克风/扬声器没被系统静音（2026-12-14 实测双静音
-    是此前完全没识别的根因）。只解除静音并把过低音量抬到可用，不动其他设置。"""
+
+VOLUME_FLOORS = {"render": 0.35, "capture": 0.8}
+VOLUME_LABELS = {"render": "扬声器", "capture": "麦克风"}
+
+
+def volume_adjustment_plan(state):
+    """根据只读状态算调整计划；无需调整返回 {}。纯函数可测。"""
+    plan = {}
+    for name, floor in VOLUME_FLOORS.items():
+        cur = (state or {}).get(name) or {}
+        action = {}
+        if cur.get("mute"):
+            action["unmute"] = True
+        try:
+            vol = float(cur.get("vol"))
+        except (TypeError, ValueError):
+            vol = None
+        if vol is not None and vol < floor:
+            action["vol"] = floor
+        if action:
+            plan[name] = action
+    return plan
+
+
+def volume_request_detail(state, plan):
+    lines = ["语音模式检测到系统音量需要调整。未经你同意，Core 不会碰系统音量。", ""]
+    for name, action in plan.items():
+        cur = (state or {}).get(name) or {}
+        parts = []
+        if action.get("unmute"):
+            parts.append("解除静音")
+        if "vol" in action:
+            parts.append("音量 %d%% → %d%%" % (
+                round(float(cur.get("vol") or 0) * 100),
+                round(action["vol"] * 100)))
+        lines.append("%s：%s" % (VOLUME_LABELS.get(name, name),
+                                 "，".join(parts)))
+    lines += ["", "点「同意执行」才调整；拒绝或 30 秒不操作则保持原样。"]
+    return "\n".join(lines)
+
+
+def _endpoint_volumes():
+    """枚举默认扬声器/麦克风的 IAudioEndpointVolume（COM 原始调用）。"""
     import ctypes
     from ctypes import POINTER, byref, c_bool, c_float, c_int, c_void_p, wintypes
     ole32 = ctypes.windll.ole32
@@ -551,25 +638,50 @@ def ensure_audio():
             byref(guid("{BCDE0395-E52F-467C-8E3D-C4579291692E}")), None, 1,
             byref(guid("{A95664D2-9614-4F35-A746-DE8DB63617E6}")),
             byref(enum)) != 0:
-        return {}
+        return
     get_default = vt(enum, 4, c_int, [c_int, c_int, POINTER(c_void_p)])
-    result = {}
-    for flow, name, floor in ((0, "render", 0.35), (1, "capture", 1.0)):
+    for flow, name in ((0, "render"), (1, "capture")):
         dev = c_void_p()
         if get_default(enum, flow, 1, byref(dev)) != 0:
             continue
         activate = vt(dev, 3, c_int,
-                      [POINTER(GUID), wintypes.DWORD, c_void_p, POINTER(c_void_p)])
+                      [POINTER(GUID), wintypes.DWORD, c_void_p,
+                       POINTER(c_void_p)])
         vol = c_void_p()
         if activate(dev, byref(guid("{5CDF2C82-841E-4546-9722-0CF74078229A}")),
                     1, None, byref(vol)) != 0:
             continue
+        yield name, vol, vt
+
+
+def audio_state():
+    """只读记录扬声器/麦克风静音与音量，绝不修改系统音量。
+
+    2026-12-15 用户规则：进了语音也不许 Core 碰系统音量，除非先弹
+    请求窗口经他同意。旧逻辑每次语音启动自动解除静音并抬音量，
+    已移除；调整只能走 _request_volume_adjustment 审批后 adjust_audio。
+    """
+    from ctypes import POINTER, byref, c_bool, c_float, c_int
+    result = {}
+    for name, vol, vt in _endpoint_volumes():
         mute, level = c_bool(), c_float()
         vt(vol, 15, c_int, [POINTER(c_bool)])(vol, byref(mute))
         vt(vol, 9, c_int, [POINTER(c_float)])(vol, byref(level))
-        result[name] = {"mute": bool(mute.value), "vol": round(level.value, 3)}
-        if mute.value:
-            vt(vol, 14, c_int, [c_bool, c_void_p])(vol, False, None)
-        if level.value < floor:
-            vt(vol, 7, c_int, [c_float, c_void_p])(vol, floor, None)
+        result[name] = {"mute": bool(mute.value),
+                        "vol": round(level.value, 3)}
     return result
+
+
+def adjust_audio(plan):
+    """按已获用户同意的计划调整音量；唯一允许写系统音量的入口。"""
+    from ctypes import c_bool, c_float, c_int, c_void_p
+    for name, vol, vt in _endpoint_volumes():
+        action = (plan or {}).get(name)
+        if not action:
+            continue
+        if action.get("unmute"):
+            vt(vol, 14, c_int, [c_bool, c_void_p])(vol, False, None)
+        if "vol" in action:
+            vt(vol, 7, c_int, [c_float, c_void_p])(
+                vol, float(action["vol"]), None)
+    return audio_state()

@@ -51,7 +51,8 @@ pub fn read_mode(config_path: &PathBuf) -> Mode {
 
 #[derive(Clone, Deserialize, Default)]
 pub struct DecideRequest {
-    /// check=只硬检；exec=硬检+档位+审批；approve_only=档位+审批；tool=聊天档工具门
+    /// check=只硬检；exec=硬检+档位+审批；approve_only=档位+审批；
+    /// tool=聊天档工具门；confirm_always=任何档位都弹窗（系统音量专用）
     pub kind: String,
     #[serde(default)]
     pub action: String,
@@ -72,6 +73,9 @@ pub struct DecideRequest {
     /// read|write|command|mcp|url，check 时指明检查面
     #[serde(default)]
     pub check: String,
+    /// confirm_always 弹窗超时秒数（0=用默认审批超时，上限 300）
+    #[serde(default)]
+    pub timeout_secs: u64,
 }
 
 #[derive(Clone, Serialize)]
@@ -263,6 +267,31 @@ impl Gate {
                 mode: mode.as_str().into(),
             };
         }
+        // 2.5) 无条件确认：任何档位（含完全权限）都弹窗，拒绝/超时不动。
+        // 系统音量调整专用（用户 2026-12-15 规则：先弹请求窗经他同意）。
+        if req.kind == "confirm_always" {
+            let title = if req.title.is_empty() { action.clone() } else { req.title.clone() };
+            let timeout = if req.timeout_secs == 0 {
+                self.approval_timeout
+            } else {
+                Duration::from_secs(req.timeout_secs.min(300))
+            };
+            let ok = self.approvals.wait_decision(&title, &detail, timeout);
+            self.audit.write(
+                &action, &detail, mode.as_str(),
+                if ok { "approved" } else { "rejected" }, "",
+            );
+            return Decision {
+                allowed: ok,
+                decision: if ok { "approved".into() } else { "rejected".into() },
+                reason: if ok {
+                    String::new()
+                } else {
+                    "用户拒绝或超时未同意，保持原样，不要重试。".into()
+                },
+                mode: mode.as_str().into(),
+            };
+        }
         // 3) 三档
         match mode {
             Mode::Chat => deny(
@@ -376,6 +405,35 @@ mod tests {
             panic!("no pending approval seen");
         });
         assert!(gate.decide(&exec_cmd("Get-Date")).allowed);
+        t.join().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    #[test]
+    fn confirm_always_pops_even_in_full_mode() {
+        // 系统音量规则：完全权限档也必须弹窗，超时拒绝、同意才放行
+        let (gate, dir) = gate_with_mode("full");
+        let req = DecideRequest {
+            kind: "confirm_always".into(),
+            action: "adjust_system_volume".into(),
+            title: "请求调整系统音量".into(),
+            detail: "扬声器：解除静音".into(),
+            ..Default::default()
+        };
+        assert!(!gate.decide(&req).allowed);
+        let approvals = gate.approvals.clone();
+        let t = std::thread::spawn(move || {
+            for _ in 0..50 {
+                let pending = approvals.pending();
+                if let Some(p) = pending.first() {
+                    assert_eq!(p.title, "请求调整系统音量");
+                    assert!(approvals.decide(&p.id, true));
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("no pending approval seen");
+        });
+        assert!(gate.decide(&req).allowed);
         t.join().unwrap();
         let _ = std::fs::remove_dir_all(dir);
     }

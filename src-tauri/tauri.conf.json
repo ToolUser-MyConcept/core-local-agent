@@ -49,6 +49,21 @@
         "url": "index.html#/voice",
         "visible": false,
         "width": 234
+      },
+      {
+        "alwaysOnTop": true,
+        "center": true,
+        "decorations": false,
+        "height": 320,
+        "label": "approval",
+        "resizable": false,
+        "shadow": false,
+        "skipTaskbar": true,
+        "title": "主机智能体请求",
+        "transparent": true,
+        "url": "index.html#/approval",
+        "visible": false,
+        "width": 440
       }
     ]
   },
