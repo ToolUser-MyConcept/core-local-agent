@@ -815,7 +815,7 @@ fn read_focus(paths: &Paths, since_ep: f64) -> (Vec<FocusRow>, Option<String>) {
     if let Ok(rd) = std::fs::read_dir(dir) {
         for e in rd.flatten() {
             let name = e.file_name().to_string_lossy().to_string();
-            if name.starts_with("focus-") && name.ends_with(".jsonl") && name.len() == 18 {
+            if name.starts_with("focus-") && name.ends_with(".jsonl") && name.len() == 22 {
                 let date = &name[6..16];
                 if date >= floor.as_str() {
                     files.push(e.path());
@@ -1129,7 +1129,8 @@ pub fn latest_activity(paths: &Paths, cfg: &Map<String, Value>) -> String {
         return String::new();
     }
     let (rows, _) = read_focus(paths, now_ts() - 86400.0);
-    match rows.last() {
+    // 感知栏报用户在用的应用，不报 Core 自己抢焦点的窗口
+    match rows.iter().rev().find(|r| r.proc != "core.exe") {
         Some(r) => {
             let title = truncate_chars(&r.title.replace('\n', " "), 48);
             let text = if title.trim().is_empty() {
@@ -1347,6 +1348,29 @@ mod tests {
         let (ok, _) = candidates_discard(&p, bad["id"].as_str().unwrap());
         assert!(ok);
         assert!(candidates_list(&p).is_empty());
+    }
+
+    #[test]
+    fn latest_activity_reads_dated_focus_log() {
+        // 回归：focus-YYYY-MM-DD.jsonl 长 22，旧校验 18 把按天日志全滤掉，
+        // 感知栏只剩 legacy 旧文件、一个多小时不变。
+        let p = tmp_paths("perception");
+        std::fs::create_dir_all(&p.perception_dir).unwrap();
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let now = now_ts();
+        let line = |t: f64, proc: &str, title: &str| {
+            json!({"t": t, "ev": "focus", "proc": proc, "title": title}).to_string()
+        };
+        std::fs::write(
+            p.perception_dir.join(format!("focus-{today}.jsonl")),
+            format!("{}\n{}\n{}\n", line(now - 3600.0, "old.exe", "旧"), line(now - 5.0, "chrome.exe", "新页"), line(now - 1.0, "core.exe", "主机智能体")),
+        ).unwrap();
+        std::fs::write(
+            p.perception_dir.join("focus.jsonl"),
+            format!("{}\n", line(now - 86400.0, "legacy.exe", "远古")),
+        ).unwrap();
+        let cfg = load_config(&p);
+        assert_eq!(latest_activity(&p, &cfg), "chrome.exe · 新页");
     }
 
     #[test]

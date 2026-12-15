@@ -25,6 +25,7 @@ import datetime
 import json
 import os
 import secrets
+import subprocess
 import sys
 import threading
 import time
@@ -597,8 +598,97 @@ def _heartbeat_loop():
         time.sleep(2)
 
 
+# ------------------------------------------------------------ 活动采集托管
+HOOK_SCRIPT = os.path.join(os.path.dirname(HERE), "perception", "focus_hook.py")
+HOOK_HEARTBEAT = os.path.join(config.PERCEPTION_DIR, "hook.heartbeat")
+HOOK_LOG = os.path.join(config.PERCEPTION_DIR, "hook_supervisor.log")
+
+
+def _hook_log(msg):
+    try:
+        os.makedirs(config.PERCEPTION_DIR, exist_ok=True)
+        with open(HOOK_LOG, "a", encoding="utf-8") as f:
+            f.write("%s  %s\n" % (datetime.datetime.now().strftime(
+                "%Y-%m-%d %H:%M:%S"), msg))
+    except Exception:
+        pass
+
+
+def _hook_heartbeat_age(now=None):
+    try:
+        with open(HOOK_HEARTBEAT, "r", encoding="utf-8") as f:
+            ts = float(f.read().strip())
+    except Exception:
+        return None
+    return (now or time.time()) - ts
+
+
+def _spawn_focus_hook(keep_days=7):
+    """拉起 focus_hook 子进程（Windows）；钩子自带单实例互斥与暂停检查。"""
+    if not os.path.isfile(HOOK_SCRIPT):
+        _hook_log("找不到钩子脚本: %s" % HOOK_SCRIPT)
+        return None
+    base = os.path.dirname(sys.executable)
+    cand = os.path.join(base, "pythonw.exe")
+    exe = cand if os.path.isfile(cand) else sys.executable
+    err_path = os.path.join(config.PERCEPTION_DIR, "hook_stderr.log")
+    flags_list = [0]
+    if os.name == "nt":
+        flags_list = [0x00000200 | 0x00000008 | 0x01000000,  # breakaway
+                      0x00000200 | 0x00000008, 0]
+    last = ""
+    for flags in flags_list:
+        try:
+            errf = open(err_path, "a", encoding="utf-8")
+            proc = subprocess.Popen(
+                [exe, HOOK_SCRIPT, "--keep-days", str(keep_days)],
+                cwd=os.path.dirname(HOOK_SCRIPT),
+                stdin=subprocess.DEVNULL, stdout=errf,
+                stderr=subprocess.STDOUT, creationflags=flags,
+                close_fds=True)
+            _hook_log("已启动焦点钩子 pid=%d" % proc.pid)
+            return proc
+        except Exception as e:
+            last = "%s: %s" % (type(e).__name__, e)
+    _hook_log("启动焦点钩子失败: %s" % last)
+    return None
+
+
+def _hook_supervisor_loop(cfg=None, spawn=None, interval=15.0,
+                          heartbeat_max_age=60.0, iterations=None):
+    """v2 桥托管活动采集：心跳过期就拉起 focus_hook。
+
+    隐私开关保留：启动时按 cfg 同步暂停文件；钩子写入前每 2 秒
+    检查 collection_paused，暂停即不记录。脱敏在 Rust 读取层。
+    """
+    cfg = cfg if cfg is not None else config.load()
+    privacy.set_collection_enabled(
+        cfg.get("activity_collection_enabled", True) is not False)
+    keep_days = int(cfg.get("activity_retention_days",
+                            cfg.get("keep_days", 7)))
+    spawn = spawn or (lambda: _spawn_focus_hook(keep_days))
+    proc = None
+    n = 0
+    while iterations is None or n < iterations:
+        n += 1
+        age = _hook_heartbeat_age()
+        ours_dead = proc is not None and proc.poll() is not None
+        if age is None or age > heartbeat_max_age or ours_dead:
+            if ours_dead and age is not None and age <= heartbeat_max_age:
+                proc = None  # 已有健康钩子接管，不重复拉
+            else:
+                proc = spawn()
+        if iterations is not None and n >= iterations:
+            break
+        time.sleep(interval)
+    return proc
+
+
 def main():
     threading.Thread(target=_heartbeat_loop, daemon=True).start()
+    if os.name == "nt" and not os.environ.get("CORE_DISABLE_HOOK"):
+        threading.Thread(target=_hook_supervisor_loop, daemon=True,
+                         name="hook-supervisor").start()
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=0)
     args = ap.parse_args()

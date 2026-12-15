@@ -117,11 +117,9 @@ class VoiceEngine:
     """
 
     def __init__(self, on_utterance, on_state=None, on_level=None,
-                 on_error=None, volume_approver=None):
-        # volume_approver(title, detail)->bool：调系统音量前必须经用户
-        # 弹窗同意（2026-12-15 用户规则）；None 时走 Rust 门控
-        # confirm_always，门控不可用即拒绝，绝不擅自碰音量。
-        self._volume_approver = volume_approver
+                 on_error=None):
+        # 2026-12-15 用户规则（晚间修订）：音量申请窗已关闭。进/出
+        # 语音都不弹申请、不调系统音量，只读记录状态；没指令绝不碰。
         self.on_utterance = on_utterance
         self.on_state = on_state or (lambda s: None)
         self.on_level = on_level or (lambda v: None)
@@ -144,7 +142,6 @@ class VoiceEngine:
         self._echo_rms = 0.0
         self._gain = 1.0
         self._generation = 0
-        self._volume_thread = None
 
     # ------------------------------------------------------------ 模型
     def _load(self):
@@ -199,7 +196,7 @@ class VoiceEngine:
         state = {}
         try:
             state = audio_state()
-            _vlog("start audio_state=%s (read-only until user approves)"
+            _vlog("start audio_state=%s (read-only; no volume request)"
                   % state)
         except Exception as e:
             _vlog("start audio_state error %r" % e)
@@ -209,44 +206,14 @@ class VoiceEngine:
         generation = self._generation
         threading.Thread(target=self._run, daemon=True,
                          name="voice-mode").start()
-        plan = volume_adjustment_plan(state)
-        if plan:
-            self._volume_thread = threading.Thread(
-                target=self._request_volume_adjustment,
-                args=(state, plan, generation), daemon=True,
-                name="voice-volume-approval")
-            self._volume_thread.start()
         return True, ""
 
-    def _request_volume_adjustment(self, state, plan, generation):
-        """静音/音量过低时弹请求窗；同意才调，拒绝/超时/已退出不动。"""
-        detail = volume_request_detail(state, plan)
-        _vlog("volume adjustment approval requested plan=%s" % plan)
-        try:
-            if self._volume_approver is not None:
-                approved = bool(self._volume_approver(
-                    "请求调整系统音量", detail))
-            else:
-                import rust_gate
-                approved = rust_gate.confirm_always(
-                    "请求调整系统音量", detail, timeout_secs=30)
-        except Exception as e:
-            _vlog("volume adjustment approval error %r; untouched" % e)
-            return
-        if not approved:
-            _vlog("volume adjustment rejected/timeout; system volume untouched")
-            return
-        if not self.active or generation != self._generation:
-            _vlog("volume adjustment approved after voice exit; skipped")
-            return
-        try:
-            after = adjust_audio(plan)
-            _vlog("volume adjustment approved and applied after=%s" % after)
-        except Exception as e:
-            _vlog("volume adjustment apply error %r" % e)
-
     def stop(self):
-        _vlog("stop")
+        try:
+            _vlog("stop audio_state=%s (read-only; no volume request)"
+                  % audio_state())
+        except Exception as e:
+            _vlog("stop audio_state error %r" % e)
         self.active = False
         self._stop.set()
         self.stop_speaking()
@@ -593,22 +560,6 @@ def volume_adjustment_plan(state):
     return plan
 
 
-def volume_request_detail(state, plan):
-    lines = ["语音模式检测到系统音量需要调整。未经你同意，Core 不会碰系统音量。", ""]
-    for name, action in plan.items():
-        cur = (state or {}).get(name) or {}
-        parts = []
-        if action.get("unmute"):
-            parts.append("解除静音")
-        if "vol" in action:
-            parts.append("音量 %d%% → %d%%" % (
-                round(float(cur.get("vol") or 0) * 100),
-                round(action["vol"] * 100)))
-        lines.append("%s：%s" % (VOLUME_LABELS.get(name, name),
-                                 "，".join(parts)))
-    lines += ["", "点「同意执行」才调整；拒绝或 30 秒不操作则保持原样。"]
-    return "\n".join(lines)
-
 
 def _endpoint_volumes():
     """枚举默认扬声器/麦克风的 IAudioEndpointVolume（COM 原始调用）。"""
@@ -657,9 +608,9 @@ def _endpoint_volumes():
 def audio_state():
     """只读记录扬声器/麦克风静音与音量，绝不修改系统音量。
 
-    2026-12-15 用户规则：进了语音也不许 Core 碰系统音量，除非先弹
-    请求窗口经他同意。旧逻辑每次语音启动自动解除静音并抬音量，
-    已移除；调整只能走 _request_volume_adjustment 审批后 adjust_audio。
+    2026-12-15 用户规则（晚间修订）：音量申请窗已关闭，进/出语音
+    都不弹申请、不调音量，只读记录。adjust_audio 仅保留给未来
+    显式用户指令，且必须先经 confirm_always 审批。
     """
     from ctypes import POINTER, byref, c_bool, c_float, c_int
     result = {}
@@ -673,7 +624,7 @@ def audio_state():
 
 
 def adjust_audio(plan):
-    """按已获用户同意的计划调整音量；唯一允许写系统音量的入口。"""
+    """显式用户指令经 confirm_always 审批后才可调用；语音进出绝不调用。"""
     from ctypes import c_bool, c_float, c_int, c_void_p
     for name, vol, vt in _endpoint_volumes():
         action = (plan or {}).get(name)
