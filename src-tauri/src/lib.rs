@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 mod core;
 use core::audit::AuditLog;
-use core::gate::{ApprovalRegistry, Gate};
+use core::gate::{ApprovalRegistry, Gate, PendingApproval};
 use core::policy::Roots;
 use core::scheduler::Scheduler;
 use core::watchdog::{WatchAction, Watchdog};
@@ -41,6 +41,7 @@ struct ShellState {
     info: Mutex<Option<ServiceInfo>>,
     child: Mutex<Option<Child>>,
     gate: Mutex<Option<ServiceInfo>>,
+    approvals: Mutex<Option<Arc<ApprovalRegistry>>>,
     exiting: AtomicBool,
 }
 
@@ -218,6 +219,28 @@ fn gate_info(state: State<ShellState>) -> Result<ServiceInfo, String> {
 }
 
 #[tauri::command]
+fn approval_pending(state: State<ShellState>) -> Vec<PendingApproval> {
+    state
+        .approvals
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|a| a.pending())
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+fn approval_decide(state: State<ShellState>, id: String, approved: bool) -> bool {
+    state
+        .approvals
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|a| a.decide(&id, approved))
+        .unwrap_or(false)
+}
+
+#[tauri::command]
 fn show_window(app: AppHandle, label: String) {
     if let Some(win) = app.get_webview_window(&label) {
         let _ = win.show();
@@ -267,15 +290,16 @@ fn home_dir() -> PathBuf {
 }
 
 /// 启动 Rust 核心门控服务：权限/硬拦截/审批/调度/审计。
-fn start_core_gate() -> Option<ServiceInfo> {
+fn start_core_gate() -> Option<(ServiceInfo, Arc<ApprovalRegistry>)> {
     let root = repo_root()?;
     let home = home_dir();
     let roots = Roots::new(home.clone(), root);
     let agent_dir = home.join(".wbagent");
+    let approvals = Arc::new(ApprovalRegistry::new());
     let gate = Arc::new(Gate {
         config_path: agent_dir.join("config.json"),
         audit: Arc::new(AuditLog::new(agent_dir)),
-        approvals: Arc::new(ApprovalRegistry::new()),
+        approvals: approvals.clone(),
         approval_timeout: Duration::from_secs(300),
         roots,
     });
@@ -295,7 +319,10 @@ fn start_core_gate() -> Option<ServiceInfo> {
                         .to_string(),
                 );
             }
-            Some(ServiceInfo { port: server.port, token: server.token })
+            Some((
+                ServiceInfo { port: server.port, token: server.token },
+                approvals,
+            ))
         }
         Err(e) => {
             eprintln!("[core] 门控服务启动失败: {e}");
@@ -399,6 +426,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             service_info,
             gate_info,
+            approval_pending,
+            approval_decide,
             show_window,
             hide_self,
             quit_app
@@ -413,11 +442,15 @@ pub fn run() {
         .setup(move |app| {
             let handle = app.handle().clone();
             // 第二阶段：Rust 核心门控先行，Python 服务经环境变量接入
-            let gate_info = start_core_gate();
+            let (gate_info, approvals) = match start_core_gate() {
+                Some((gi, ap)) => (Some(gi), Some(ap)),
+                None => (None, None),
+            };
             if let Some(gi) = &gate_info {
                 *handle.state::<ShellState>().gate.lock().unwrap() =
                     Some(gi.clone());
             }
+            *handle.state::<ShellState>().approvals.lock().unwrap() = approvals;
             match spawn_service(gate_info.as_ref()) {
                 Ok((info, child)) => {
                     let state = handle.state::<ShellState>();

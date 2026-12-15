@@ -97,7 +97,13 @@ export const api = {
       `/job?id=${encodeURIComponent(id)}`,
     ),
   approve: async (id: string, approved: boolean) => {
-    // Rust 审批注册表优先；旧 Python 事件审批兜底
+    // Rust 审批注册表优先（Tauri command 直连）；旧 Python 事件审批兜底
+    try {
+      const ok = await invoke<boolean>("approval_decide", { id, approved });
+      if (ok) return { ok: true };
+    } catch {
+      /* 继续兜底 */
+    }
     if (gateBase) {
       const resp = await fetch(gateBase + "/approval/decide", {
         method: "POST",
@@ -111,6 +117,13 @@ export const api = {
   gatePending: async (): Promise<
     { id: string; title: string; detail: string }[]
   > => {
+    try {
+      return await invoke<{ id: string; title: string; detail: string }[]>(
+        "approval_pending",
+      );
+    } catch {
+      /* 继续 HTTP 兜底 */
+    }
     if (!gateBase) return [];
     const resp = await fetch(gateBase + "/approval/pending", {
       headers: { "X-Core-Token": gateToken },
