@@ -304,7 +304,11 @@ impl Gate {
 mod tests {
     use super::*;
     fn gate_with_mode(mode: &str) -> (Gate, PathBuf) {
-        let dir = std::env::temp_dir().join(format!("core-gate-test-{}-{}", std::process::id(), mode));
+        static SEQ: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "core-gate-test-{}-{}-{}", std::process::id(), mode, seq));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join(".wbagent")).unwrap();
         let cfg = dir.join(".wbagent").join("config.json");
