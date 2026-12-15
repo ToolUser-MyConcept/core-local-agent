@@ -19,10 +19,19 @@ pub struct CoreServer {
 const MAX_BODY: usize = 256 * 1024;
 
 fn respond(stream: &mut TcpStream, code: u16, body: &serde_json::Value) {
+    respond_origin(stream, code, body, "http://tauri.localhost")
+}
+
+fn respond_origin(
+    stream: &mut TcpStream,
+    code: u16,
+    body: &serde_json::Value,
+    origin: &str,
+) {
     let text = body.to_string();
     let resp = format!(
         "HTTP/1.1 {code} OK\r\nContent-Type: application/json\r\n\
-         Content-Length: {}\r\nAccess-Control-Allow-Origin: http://tauri.localhost\r\n\
+         Content-Length: {}\r\nAccess-Control-Allow-Origin: {origin}\r\n\
          Access-Control-Allow-Headers: Content-Type, X-Core-Token\r\n\
          Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
          Connection: close\r\n\r\n{text}",
@@ -53,6 +62,7 @@ fn handle(
     let (method, path) = (parts[0].to_string(), parts[1].to_string());
     let mut content_length = 0usize;
     let mut given_token = String::new();
+    let mut origin = "http://tauri.localhost".to_string();
     loop {
         let mut line = String::new();
         match reader.read_line(&mut line) {
@@ -68,18 +78,29 @@ fn handle(
             match k.trim().to_lowercase().as_str() {
                 "content-length" => content_length = v.trim().parse().unwrap_or(0),
                 "x-core-token" => given_token = v.trim().to_string(),
+                "origin" => {
+                    let o = v.trim();
+                    if matches!(
+                        o,
+                        "http://tauri.localhost"
+                            | "http://localhost:5173"
+                            | "http://127.0.0.1:5173"
+                    ) {
+                        origin = o.to_string();
+                    }
+                }
                 _ => {}
             }
         }
     }
     if method == "OPTIONS" {
-        return respond(&mut stream, 204, &serde_json::json!({}));
+        return respond_origin(&mut stream, 204, &serde_json::json!({}), &origin);
     }
     if given_token != token {
-        return respond(&mut stream, 401, &serde_json::json!({"error": "unauthorized"}));
+        return respond_origin(&mut stream, 401, &serde_json::json!({"error": "unauthorized"}), &origin);
     }
     if content_length > MAX_BODY {
-        return respond(&mut stream, 413, &serde_json::json!({"error": "body too large"}));
+        return respond_origin(&mut stream, 413, &serde_json::json!({"error": "body too large"}), &origin);
     }
     let mut buf = vec![0u8; content_length];
     if content_length > 0 && reader.read_exact(&mut buf).is_err() {
@@ -89,45 +110,45 @@ fn handle(
         serde_json::from_slice(&buf).unwrap_or(serde_json::json!({}));
     let route = path.split('?').next().unwrap_or("");
     match (method.as_str(), route) {
-        ("GET", "/health") => respond(&mut stream, 200, &serde_json::json!({"ok": true})),
+        ("GET", "/health") => respond_origin(&mut stream, 200, &serde_json::json!({"ok": true}), &origin),
         ("POST", "/decide") => {
             let req: DecideRequest = serde_json::from_value(body).unwrap_or_default();
             let decision = gate.decide(&req);
-            respond(&mut stream, 200, &serde_json::to_value(decision).unwrap());
+            respond_origin(&mut stream, 200, &serde_json::to_value(decision).unwrap(), &origin);
         }
         ("GET", "/approval/pending") => {
             let pending = gate.approvals.pending();
-            respond(&mut stream, 200, &serde_json::json!({"pending": pending}));
+            respond_origin(&mut stream, 200, &serde_json::json!({"pending": pending}), &origin);
         }
         ("POST", "/approval/decide") => {
             let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("");
             let approved = body.get("approved").and_then(|v| v.as_bool()).unwrap_or(false);
             let ok = gate.approvals.decide(id, approved);
-            respond(&mut stream, if ok { 200 } else { 404 }, &serde_json::json!({"ok": ok}));
+            respond_origin(&mut stream, if ok { 200 } else { 404 }, &serde_json::json!({"ok": ok}), &origin);
         }
         ("POST", "/audit") => {
             let g = |k: &str| body.get(k).and_then(|v| v.as_str()).unwrap_or("");
             gate.audit.write(g("action"), g("detail"), g("mode"), g("decision"), g("result"));
-            respond(&mut stream, 200, &serde_json::json!({"ok": true}));
+            respond_origin(&mut stream, 200, &serde_json::json!({"ok": true}), &origin);
         }
         ("POST", "/scheduler/acquire") => {
             let wait_ms = body.get("wait_ms").and_then(|v| v.as_u64()).unwrap_or(120_000);
             match scheduler.acquire(Duration::from_millis(wait_ms.min(300_000))) {
-                Some(lease) => respond(
-                    &mut stream, 200, &serde_json::json!({"ok": true, "lease": lease})),
-                None => respond(
-                    &mut stream, 429, &serde_json::json!({"ok": false, "error": "scheduler busy"})),
+                Some(lease) => respond_origin(
+                    &mut stream, 200, &serde_json::json!({"ok": true, "lease": lease}), &origin),
+                None => respond_origin(
+                    &mut stream, 429, &serde_json::json!({"ok": false, "error": "scheduler busy"}), &origin),
             }
         }
         ("POST", "/scheduler/release") => {
             let lease = body.get("lease").and_then(|v| v.as_str()).unwrap_or("");
             let ok = scheduler.release(lease);
-            respond(&mut stream, 200, &serde_json::json!({"ok": ok}));
+            respond_origin(&mut stream, 200, &serde_json::json!({"ok": ok}), &origin);
         }
         ("GET", "/scheduler/stats") => {
-            respond(&mut stream, 200, &serde_json::to_value(scheduler.stats()).unwrap());
+            respond_origin(&mut stream, 200, &serde_json::to_value(scheduler.stats()).unwrap(), &origin);
         }
-        _ => respond(&mut stream, 404, &serde_json::json!({"error": "not found"})),
+        _ => respond_origin(&mut stream, 404, &serde_json::json!({"error": "not found"}), &origin),
     }
 }
 
