@@ -1,13 +1,16 @@
 //! Rust 核心门控服务：127.0.0.1 随机端口 + 令牌，标准库 TcpListener。
 //! 端点：POST /decide、GET /approval/pending、POST /approval/decide、
 //! POST /audit、POST /scheduler/acquire、POST /scheduler/release、
-//! GET /scheduler/stats、GET /health。Python 与前端都经此过安全决策。
+//! GET /scheduler/stats、GET /health，及第三阶段执行层
+//! POST /exec/command、/exec/file/write|read|list|search、
+//! /exec/screenshot、/exec/input（门控在执行引擎内先行）。
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 use std::time::Duration;
 
+use super::exec::ExecEngine;
 use super::gate::{DecideRequest, Gate};
 use super::scheduler::Scheduler;
 
@@ -17,6 +20,8 @@ pub struct CoreServer {
 }
 
 const MAX_BODY: usize = 256 * 1024;
+/// 执行层写文件 content 上限 200000 字符，JSON 转义后可达数 MB。
+const MAX_EXEC_BODY: usize = 4 * 1024 * 1024;
 
 fn respond(stream: &mut TcpStream, code: u16, body: &serde_json::Value) {
     respond_origin(stream, code, body, "http://tauri.localhost")
@@ -44,6 +49,7 @@ fn handle(
     mut stream: TcpStream,
     gate: Arc<Gate>,
     scheduler: Arc<Scheduler>,
+    exec: Arc<ExecEngine>,
     token: String,
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(320)));
@@ -99,7 +105,13 @@ fn handle(
     if given_token != token {
         return respond_origin(&mut stream, 401, &serde_json::json!({"error": "unauthorized"}), &origin);
     }
-    if content_length > MAX_BODY {
+    let route_peek = path.split('?').next().unwrap_or("");
+    let body_cap = if route_peek.starts_with("/exec/") {
+        MAX_EXEC_BODY
+    } else {
+        MAX_BODY
+    };
+    if content_length > body_cap {
         return respond_origin(&mut stream, 413, &serde_json::json!({"error": "body too large"}), &origin);
     }
     let mut buf = vec![0u8; content_length];
@@ -109,6 +121,10 @@ fn handle(
     let body: serde_json::Value =
         serde_json::from_slice(&buf).unwrap_or(serde_json::json!({}));
     let route = path.split('?').next().unwrap_or("");
+    if method == "POST" && route.starts_with("/exec/") {
+        let (code, out) = exec.handle(route, &body);
+        return respond_origin(&mut stream, code, &out, &origin);
+    }
     match (method.as_str(), route) {
         ("GET", "/health") => respond_origin(&mut stream, 200, &serde_json::json!({"ok": true}), &origin),
         ("POST", "/decide") => {
@@ -154,14 +170,20 @@ fn handle(
 
 /// 启动门控服务（后台线程），返回端口与令牌。
 pub fn start(gate: Arc<Gate>, scheduler: Arc<Scheduler>, token: String) -> std::io::Result<CoreServer> {
+    let exec = Arc::new(ExecEngine::new(gate.clone()));
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
     let port = listener.local_addr()?.port();
     let token_clone = token.clone();
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             if let Ok(stream) = stream {
-                let (g, s, t) = (gate.clone(), scheduler.clone(), token_clone.clone());
-                std::thread::spawn(move || handle(stream, g, s, t));
+                let (g, s, e, t) = (
+                    gate.clone(),
+                    scheduler.clone(),
+                    exec.clone(),
+                    token_clone.clone(),
+                );
+                std::thread::spawn(move || handle(stream, g, s, e, t));
             }
         }
     });

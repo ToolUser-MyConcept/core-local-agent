@@ -256,6 +256,16 @@ fn hide_self(window: tauri::Window) {
 }
 
 #[tauri::command]
+fn autostart_status() -> bool {
+    core::autostart::autostart_enabled()
+}
+
+#[tauri::command]
+fn autostart_set(on: bool) -> Result<bool, String> {
+    core::autostart::set_autostart(on)
+}
+
+#[tauri::command]
 fn quit_app(app: AppHandle, state: State<ShellState>) {
     state.exiting.store(true, Ordering::SeqCst);
     if let Some(mut child) = state.child.lock().unwrap().take() {
@@ -430,6 +440,8 @@ pub fn run() {
             gate_info,
             approval_pending,
             approval_decide,
+            autostart_status,
+            autostart_set,
             show_window,
             hide_self,
             quit_app
