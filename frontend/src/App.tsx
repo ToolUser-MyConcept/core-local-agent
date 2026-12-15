@@ -261,19 +261,17 @@ function Panel() {
     t("suggest_what_doing", lang),
     t("suggest_summarize", lang),
   ];
-  const genericReplyChips = [
-    t("reply_expand", lang),
-    t("reply_example", lang),
-    t("reply_next_step", lang),
-  ];
-  // AI 快捷建议：后端按场景生成/缓存/节流，/state 轮询带回；
-  // 未生成或失败时回退通用按钮，不阻塞 UI。
+  // AI 快捷建议：后端按场景生成/缓存/节流，/state 轮询带回。
+  // 感知未生成或失败时回退通用按钮；回复由智能体按语境判断 0-3 条，
+  // 0 条/未生成/失败一律不显示，不硬塞通用款。
   const perceptionChips =
     (state?.perception_suggestions?.length ?? 0) >= 2
       ? state!.perception_suggestions!.slice(0, 2)
       : genericPerceptionChips;
   const aiReplyChips =
-    state?.reply_suggestions?.length === 3 ? state.reply_suggestions : null;
+    state?.reply_suggestions && state.reply_suggestions.length > 0
+      ? state.reply_suggestions.slice(0, 3)
+      : null;
   const lastAssistantIdx = msgs.reduce(
     (acc, m, i) => (m.role === "assistant" ? i : acc),
     -1,
@@ -424,12 +422,9 @@ function Panel() {
             )}
             <div className={`msg ${m.role}`}>
               {m.text}
-              {view === "chat" && m.role === "assistant" && (
+              {view === "chat" && i === lastAssistantIdx && aiReplyChips && (
                 <span className="reply-chips">
-                  {(i === lastAssistantIdx && aiReplyChips
-                    ? aiReplyChips
-                    : genericReplyChips
-                  ).map((c) => (
+                  {aiReplyChips.map((c) => (
                     <button key={c} className="chip small" disabled={busy} onClick={() => void sendText(c)}>
                       {c}
                     </button>

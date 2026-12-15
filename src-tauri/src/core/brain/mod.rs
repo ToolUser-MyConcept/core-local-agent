@@ -554,7 +554,7 @@ impl BrainService {
         let system = if kind == "perception" {
             "你是桌面智能体的快捷对话生成器。根据用户当前屏幕活动，生成 2 条他最可能想对智能体说的话：贴合当前场景、具体、可直接执行或追问，每条不超过 24 字，第一人称口吻。不要泛泛的「总结一下」。只输出 JSON 数组，如 [\"…\",\"…\"]，不要解释。"
         } else {
-            "你是桌面智能体的快捷回复生成器。根据刚结束的一轮问答，生成 3 条用户最可能接着说的话：贴合上文、具体，每条不超过 24 字，第一人称口吻。只输出 JSON 数组，如 [\"…\",\"…\",\"…\"]，不要解释。"
+            "你是桌面智能体的快捷回复判断器。根据刚结束的一轮问答，判断此刻给用户快捷回复是否有用，生成 0 到 3 条用户最可能接着说的话。目的是贴合当下需求、方便用户一键继续：只有存在自然的追问、确认、选择或下一步时才给；回答已完整、只是寒暄、用户更可能自己输入、或没有贴合语境的选项时，输出空数组 []，不要凑数。数量按需要定：一个明确下一步就 1 条，几个并列选择才 2 到 3 条。每条不超过 24 字，第一人称口吻、具体可直接发送。只输出 JSON 数组，如 []、[\"…\"]、[\"…\",\"…\"]，不要解释。"
         };
         let system = if lang_en {
             format!("{system}\nWrite the suggestions in English, each under 8 words.")
@@ -573,14 +573,16 @@ impl BrainService {
             "background",
             &|_, _| {},
         );
-        let chips = reply
+        // reply 类模型可判断 0 条：合法空数组也要缓存，避免反复生成烧额度；
+        // 解析失败（None）不缓存，前端同样不显示，绝不硬塞通用款。
+        let parsed = reply
             .ok()
-            .map(|r| parse_suggestions(&r.text, suggest_count(kind)))
-            .unwrap_or_default();
+            .and_then(|r| parse_suggestions_opt(&r.text, kind));
+        let generated = parsed.is_some();
         {
             let mut inner = self.suggest.lock().unwrap();
             inner.inflight.remove(kind);
-            if chips.len() == suggest_count(kind) {
+            if let Some(chips) = parsed {
                 if inner.cache.len() >= SUGGEST_CACHE_KEEP
                     && !inner.cache.contains_key(key)
                 {
@@ -596,7 +598,7 @@ impl BrainService {
             }
             save_suggestions(&self.paths, &inner);
         }
-        if !self.current_suggestions(kind, cfg, None).is_empty() {
+        if generated {
             self.emit("suggestions", json!({"kind": kind}));
         }
     }
@@ -1013,18 +1015,25 @@ fn suggest_key(kind: &str, context: &str, lang: &str, model: &str) -> String {
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
     let mut h = DefaultHasher::new();
-    (kind, context, lang, model).hash(&mut h);
+    // reply 规则已改 0-3 条智能判断，版本号进键使旧 3 条缓存失效；
+    // perception 规则不变，不加版本避免无谓重生成。
+    if kind == "reply" {
+        (kind, "reply-0to3-v2", context, lang, model).hash(&mut h);
+    } else {
+        (kind, context, lang, model).hash(&mut h);
+    }
     format!("{:016x}", h.finish())
 }
 
-/// 每类快捷建议条数：屏幕感知 2 条（占地方少），AI 回复 3 条。
+/// 每类快捷建议上限：屏幕感知固定 2 条，AI 回复由模型按语境判断 0-3 条。
 fn suggest_count(kind: &str) -> usize {
     if kind == "perception" { 2 } else { 3 }
 }
 
-/// 解析模型输出的建议数组：容忍代码围栏/对象包裹，清洗去重限长，
-/// 不足 want 条返回空（前端回退通用按钮，绝不展示半成品）。
-pub fn parse_suggestions(text: &str, want: usize) -> Vec<String> {
+/// 解析模型输出：Some 表示合法判断结果（reply 可为 0-3 条，含空数组），
+/// None 表示解析失败/条数不合规（不缓存、不展示）。感知类仍须正好 2 条。
+pub fn parse_suggestions_opt(text: &str, kind: &str) -> Option<Vec<String>> {
+    let want = suggest_count(kind);
     let mut t = text.trim().to_string();
     if t.starts_with("```") {
         t = t.trim_matches('`').trim().to_string();
@@ -1040,10 +1049,10 @@ pub fn parse_suggestions(text: &str, want: usize) -> Vec<String> {
                 (Some(a), Some(b)) if b > a => {
                     match serde_json::from_str(&t[a..=b]) {
                         Ok(v) => v,
-                        Err(_) => return Vec::new(),
+                        Err(_) => return None,
                     }
                 }
-                _ => return Vec::new(),
+                _ => return None,
             }
         }
     };
@@ -1054,8 +1063,9 @@ pub fn parse_suggestions(text: &str, want: usize) -> Vec<String> {
     } else if let Some(a) = value["items"].as_array() {
         a.clone()
     } else {
-        return Vec::new();
+        return None;
     };
+    let arr_len = arr.len();
     let mut out: Vec<String> = Vec::new();
     for item in arr {
         let s = item.as_str().unwrap_or("").trim().trim_matches('"').trim().to_string();
@@ -1067,10 +1077,14 @@ pub fn parse_suggestions(text: &str, want: usize) -> Vec<String> {
             break;
         }
     }
-    if out.len() == want {
-        out
+    // 感知须正好 2 条；回复 0-3 条均为合法判断，但原始数组非空却
+    // 全被清洗掉属于半成品，按解析失败处理不缓存。
+    if kind == "perception" {
+        if out.len() == want { Some(out) } else { None }
+    } else if out.is_empty() && arr_len > 0 {
+        None
     } else {
-        Vec::new()
+        Some(out)
     }
 }
 
@@ -1091,7 +1105,7 @@ fn load_suggestions(paths: &Paths) -> SuggestInner {
                     .iter()
                     .filter_map(|x| x.as_str().map(|s| s.to_string()))
                     .collect();
-                if (2..=3).contains(&chips.len()) {
+                if chips.len() <= 3 {
                     inner.cache.insert(k.clone(), chips);
                 }
             }
@@ -1108,7 +1122,7 @@ fn load_suggestions(paths: &Paths) -> SuggestInner {
                         .collect()
                 })
                 .unwrap_or_default();
-            if !key.is_empty() && (2..=3).contains(&chips.len()) {
+            if !key.is_empty() && chips.len() <= 3 {
                 inner.current.insert(k.clone(), (key, chips));
             }
         }
@@ -1464,24 +1478,44 @@ mod tests {
 
     #[test]
     fn parse_suggestions_fallback() {
+        // 回复类 0-3 条均为合法判断（含模型主动给空数组）
+        assert_eq!(parse_suggestions_opt("[]", "reply"), Some(vec![]));
         assert_eq!(
-            parse_suggestions("[\"帮我查这个报错\",\"总结当前页面\",\"下一步怎么做\"]", 3).len(),
+            parse_suggestions_opt("[\"就按这个来\"]", "reply").unwrap().len(),
+            1
+        );
+        assert_eq!(
+            parse_suggestions_opt("[\"展开讲讲\",\"举个例子\"]", "reply").unwrap().len(),
+            2
+        );
+        assert_eq!(
+            parse_suggestions_opt("[\"帮我查这个报错\",\"总结当前页面\",\"下一步怎么做\"]", "reply").unwrap().len(),
+            3
+        );
+        // 超过 3 条截前 3；对象包裹可解析
+        assert_eq!(
+            parse_suggestions_opt("[\"甲问题\",\"乙问题\",\"丙问题\",\"丁问题\"]", "reply").unwrap().len(),
             3
         );
         assert_eq!(
-            parse_suggestions("```json\n{\"suggestions\":[\"甲问题\",\"乙问题\",\"丙问题\"]}\n```", 3).len(),
-            3
+            parse_suggestions_opt("```json\n{\"suggestions\":[\"甲问题\"]}\n```", "reply").unwrap().len(),
+            1
         );
-        // 不足 3 条/垃圾输出 -> 空，前端回退通用按钮
-        assert!(parse_suggestions("[\"只有一个\"]", 3).is_empty());
-        assert!(parse_suggestions("不是 JSON", 3).is_empty());
-        assert!(parse_suggestions("[\"重复问题\",\"重复问题\",\"重复问题\"]", 3).is_empty());
-        // 屏幕感知只要 2 条：给 3 条截前 2，给 1 条回退
+        // 垃圾输出/非空数组全被清洗 -> None，不缓存不展示
+        assert_eq!(parse_suggestions_opt("不是 JSON", "reply"), None);
+        assert_eq!(parse_suggestions_opt("[\"x\"]", "reply"), None);
+        // 重复项去重后按实际条数
         assert_eq!(
-            parse_suggestions("[\"甲问题\",\"乙问题\",\"丙问题\"]", 2),
-            vec!["甲问题".to_string(), "乙问题".to_string()]
+            parse_suggestions_opt("[\"重复问题\",\"重复问题\"]", "reply").unwrap().len(),
+            1
         );
-        assert!(parse_suggestions("[\"只有一个\"]", 2).is_empty());
+        // 感知类仍须正好 2 条：给 3 条截前 2，给 0/1 条解析失败走通用回退
+        assert_eq!(
+            parse_suggestions_opt("[\"甲问题\",\"乙问题\",\"丙问题\"]", "perception"),
+            Some(vec!["甲问题".to_string(), "乙问题".to_string()])
+        );
+        assert_eq!(parse_suggestions_opt("[\"只有一个\"]", "perception"), None);
+        assert_eq!(parse_suggestions_opt("[]", "perception"), None);
         assert_eq!(suggest_count("perception"), 2);
         assert_eq!(suggest_count("reply"), 3);
     }
@@ -1585,6 +1619,74 @@ mod tests {
             .handle("POST", "/suggestions", "", &json!({"kind": "bogus"}))
             .unwrap();
         assert_eq!(code, 400);
+    }
+
+    #[test]
+    fn mock_reply_suggestions_zero_cached() {
+        // 模型判断 0 条：合法空数组要缓存，同场景不再重复调模型
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count2 = count.clone();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            count2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 8192];
+            let mut content_length = 0usize;
+            loop {
+                let n = stream.read(&mut chunk).unwrap();
+                if n == 0 { break; }
+                buf.extend_from_slice(&chunk[..n]);
+                let text = String::from_utf8_lossy(&buf).to_string();
+                if let Some(pos) = text.find("\r\n\r\n") {
+                    for line in text[..pos].lines() {
+                        if line.to_lowercase().starts_with("content-length:") {
+                            content_length = line.split(':').nth(1)
+                                .and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+                        }
+                    }
+                    if buf.len() >= pos + 4 + content_length { break; }
+                }
+            }
+            let req = String::from_utf8_lossy(&buf).to_string();
+            assert!(req.contains("0 到 3 条"), "{req}");
+            let body = json!({"choices": [{"message": {
+                "role": "assistant", "content": "[]"
+            }, "finish_reason": "stop"}]}).to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(), body
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+        });
+        let (svc, paths) = fixture(
+            "suggest-zero",
+            json!({"base_url": format!("http://127.0.0.1:{port}")}),
+        );
+        store::session_append_turn(&paths, "好的谢谢", "不客气，有需要再叫我。");
+        let (_, res) = svc
+            .handle("POST", "/suggestions", "", &json!({"kind": "reply"}))
+            .unwrap();
+        assert_eq!(res["source"], "pending");
+        server.join().unwrap();
+        // 等后台线程落缓存后，同场景命中缓存且仍为 0 条
+        let mut source = String::new();
+        for _ in 0..100 {
+            let (_, res) = svc
+                .handle("POST", "/suggestions", "", &json!({"kind": "reply"}))
+                .unwrap();
+            source = res["source"].as_str().unwrap_or("").to_string();
+            if source == "cache" {
+                assert_eq!(res["suggestions"].as_array().unwrap().len(), 0);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(source, "cache");
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let (_, state) = svc.handle("GET", "/state", "", &json!({})).unwrap();
+        assert_eq!(state["reply_suggestions"].as_array().unwrap().len(), 0);
     }
 
     #[test]
