@@ -256,11 +256,11 @@ fn redact_rules() -> &'static Vec<(Regex, &'static str)> {
             (r"xox[baprs]-[A-Za-z0-9\-]{10,}", "xox*-***"),
             (r"AKIA[0-9A-Z]{16}", "AKIA***"),
             (r"(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", "[私钥已脱敏]"),
-            (r"(?i)\b(api[_-]?key|access[_-]?token|auth[_-]?token|password|passwd|secret)\b(\s*[:=]\s*)[^\s\"',}]{6,}", "$1$2***"),
+            (r#"(?i)\b(api[_-]?key|access[_-]?token|auth[_-]?token|password|passwd|secret)\b(\s*[:=]\s*)[^\s\"',}]{6,}"#, "$1$2***"),
             (r"eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}", "[JWT已脱敏]"),
-            (r"(?i)([?&](?:api[_-]?key|access[_-]?token|auth|token|password|secret)=)[^&\s\"']+", "$1***"),
+            (r#"(?i)([?&](?:api[_-]?key|access[_-]?token|auth|token|password|secret)=)[^&\s\"']+"#, "$1***"),
             (r"(?i)\b(cookie|set-cookie)\s*[:=]\s*[^\r\n]{8,}", "$1: ***"),
-            (r"(密码|口令|密钥|令牌)(\s*[:：=]\s*)[^\s\"',}]{4,}", "$1$2***"),
+            (r#"(密码|口令|密钥|令牌)(\s*[:：=]\s*)[^\s\"',}]{4,}"#, "$1$2***"),
             (r"(?i)\bBearer\s+[A-Za-z0-9_\-\.]{16,}", "Bearer ***"),
         ];
         raw.iter()
@@ -399,6 +399,38 @@ mod tests {
         assert!(url_block_reason("http://localhost/x").is_some());
         assert!(url_block_reason("file:///etc/passwd").is_some());
         assert!(url_block_reason("https://example.com/page").is_none());
+    }
+    #[test]
+    fn codex_test_vectors() {
+        // Codex 批量生成的 153 条安全向量（审查后纳入）；
+        // 部署口径 repo=D:/wbagent；uncertain 的公网 URL 依赖 DNS，跳过。
+        let data: serde_json::Value =
+            serde_json::from_str(include_str!("test_vectors.json")).unwrap();
+        let r = Roots::new(
+            PathBuf::from("C:/Users/tester"),
+            PathBuf::from("D:/wbagent"),
+        );
+        let mut checked = 0;
+        for case in data["cases"].as_array().unwrap() {
+            let kind = case["kind"].as_str().unwrap();
+            let input = case["input"].as_str().unwrap();
+            let expect_deny = case["expect"].as_str().unwrap() == "deny";
+            let note = case["note"].as_str().unwrap_or("");
+            if kind == "url" && note.contains("uncertain") {
+                continue;
+            }
+            let deny = match kind {
+                "command" => hard_deny_command(input).is_some()
+                    || command_protected_reason(input, &r).is_some(),
+                "write" => protected_write_reason(input, &r).is_some(),
+                "read" => sensitive_read_reason(input, &r).is_some(),
+                "url" => url_block_reason(input).is_some(),
+                _ => panic!("unknown kind {kind}"),
+            };
+            assert_eq!(deny, expect_deny, "{kind}: {input} note={note}");
+            checked += 1;
+        }
+        assert!(checked >= 150, "checked={checked}");
     }
     #[test]
     fn redact_secrets() {
