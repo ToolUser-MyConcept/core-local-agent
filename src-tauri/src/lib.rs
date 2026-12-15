@@ -286,7 +286,17 @@ fn start_core_gate() -> Option<ServiceInfo> {
         .map(char::from)
         .collect();
     match core::server::start(gate, scheduler, token) {
-        Ok(server) => Some(ServiceInfo { port: server.port, token: server.token }),
+        Ok(server) => {
+            // 仅当显式设置 CORE_GATE_INFO_FILE 时写门控信息（真机验证用）
+            if let Ok(path) = std::env::var("CORE_GATE_INFO_FILE") {
+                let _ = std::fs::write(
+                    path,
+                    serde_json::json!({"port": server.port, "token": server.token})
+                        .to_string(),
+                );
+            }
+            Some(ServiceInfo { port: server.port, token: server.token })
+        }
         Err(e) => {
             eprintln!("[core] 门控服务启动失败: {e}");
             None
