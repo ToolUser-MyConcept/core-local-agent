@@ -94,8 +94,13 @@ function useCoreState() {
         if (alive) refresh();
       })
       .catch(() => alive && setDown(true));
+    // 服务晚就绪/短暂不可达时自动重试，不把未连接状态钉死
+    const timer = setInterval(() => {
+      if (alive) refresh();
+    }, 3000);
     return () => {
       alive = false;
+      clearInterval(timer);
     };
   }, [refresh]);
   return { state, setState, down, refresh };
