@@ -158,46 +158,133 @@ fn service_post(info: &ServiceInfo, path: &str) {
     }
 }
 
-fn toggle_window(app: &AppHandle, label: &str) {
-    if let Some(win) = app.get_webview_window(label) {
-        if win.is_visible().unwrap_or(false) {
-            let _ = win.hide();
-        } else {
-            let _ = win.show();
-            let _ = win.set_focus();
+/// 快捷键状态机（用户 2026-12-15 定，严格按状态）：
+/// 未唤醒: Space→面板, V→语音；面板: V→语音, Space→未唤醒；
+/// 语音: V→未唤醒, Space→面板。Ctrl+Alt+C 已移除，避免第三入口破坏状态。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum UiState {
+    Hidden,
+    Panel,
+    Voice,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ShortcutKey {
+    Space,
+    V,
+}
+
+fn next_state(state: UiState, key: ShortcutKey) -> UiState {
+    match (state, key) {
+        (UiState::Hidden, ShortcutKey::Space) => UiState::Panel,
+        (UiState::Hidden, ShortcutKey::V) => UiState::Voice,
+        (UiState::Panel, ShortcutKey::V) => UiState::Voice,
+        (UiState::Panel, ShortcutKey::Space) => UiState::Hidden,
+        (UiState::Voice, ShortcutKey::V) => UiState::Hidden,
+        (UiState::Voice, ShortcutKey::Space) => UiState::Panel,
+    }
+}
+
+fn window_visible(app: &AppHandle, label: &str) -> bool {
+    app.get_webview_window(label)
+        .and_then(|w| w.is_visible().ok())
+        .unwrap_or(false)
+}
+
+fn current_ui_state(app: &AppHandle) -> UiState {
+    if window_visible(app, "voice") {
+        UiState::Voice
+    } else if window_visible(app, "main") {
+        UiState::Panel
+    } else {
+        UiState::Hidden
+    }
+}
+
+fn apply_ui_state(app: &AppHandle, from: UiState, to: UiState) {
+    let state = app.state::<ShellState>();
+    let info = state.info.lock().unwrap().clone();
+    if from == UiState::Voice && to != UiState::Voice {
+        if let Some(info) = &info {
+            service_post(info, "/voice/stop");
+        }
+    }
+    if to == UiState::Voice && from != UiState::Voice {
+        if let Some(info) = &info {
+            service_post(info, "/voice/start");
+        }
+    }
+    match to {
+        UiState::Hidden => {
+            if let Some(w) = app.get_webview_window("voice") {
+                let _ = w.hide();
+            }
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.hide();
+            }
+        }
+        UiState::Panel => {
+            if let Some(w) = app.get_webview_window("voice") {
+                let _ = w.hide();
+            }
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.show();
+                let _ = w.set_focus();
+            }
+        }
+        UiState::Voice => {
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.hide();
+            }
+            if let Some(w) = app.get_webview_window("settings") {
+                let _ = w.hide();
+            }
+            if let Some(w) = app.get_webview_window("voice") {
+                let _ = w.show();
+                let _ = w.set_focus();
+            }
         }
     }
 }
 
-fn toggle_voice(app: &AppHandle) {
-    let state = app.state::<ShellState>();
-    let info = state.info.lock().unwrap().clone();
-    let voice_visible = app
-        .get_webview_window("voice")
-        .and_then(|w| w.is_visible().ok())
-        .unwrap_or(false);
-    if voice_visible {
-        if let Some(info) = &info {
-            service_post(info, "/voice/stop");
-        }
-        if let Some(w) = app.get_webview_window("voice") {
-            let _ = w.hide();
-        }
-        if let Some(w) = app.get_webview_window("main") {
-            let _ = w.show();
-            let _ = w.set_focus();
-        }
-    } else {
-        if let Some(info) = &info {
-            service_post(info, "/voice/start");
-        }
-        if let Some(w) = app.get_webview_window("main") {
-            let _ = w.hide();
-        }
-        if let Some(w) = app.get_webview_window("voice") {
-            let _ = w.show();
-            let _ = w.set_focus();
-        }
+fn handle_shortcut_key(app: &AppHandle, key: ShortcutKey) {
+    let from = current_ui_state(app);
+    let to = next_state(from, key);
+    apply_ui_state(app, from, to);
+}
+
+#[cfg(test)]
+mod shortcut_state_tests {
+    use super::{next_state, ShortcutKey, UiState};
+
+    #[test]
+    fn hidden_space_shows_panel() {
+        assert_eq!(next_state(UiState::Hidden, ShortcutKey::Space), UiState::Panel);
+    }
+
+    #[test]
+    fn hidden_v_shows_voice() {
+        assert_eq!(next_state(UiState::Hidden, ShortcutKey::V), UiState::Voice);
+    }
+
+    #[test]
+    fn panel_v_switches_to_voice() {
+        assert_eq!(next_state(UiState::Panel, ShortcutKey::V), UiState::Voice);
+    }
+
+    #[test]
+    fn panel_space_hides() {
+        assert_eq!(next_state(UiState::Panel, ShortcutKey::Space), UiState::Hidden);
+    }
+
+    #[test]
+    fn voice_v_hides() {
+        assert_eq!(next_state(UiState::Voice, ShortcutKey::V), UiState::Hidden);
+    }
+
+    #[test]
+    fn voice_space_switches_to_panel() {
+        assert_eq!(next_state(UiState::Voice, ShortcutKey::Space), UiState::Panel);
     }
 }
 
@@ -416,17 +503,12 @@ pub fn run() {
         }
         return;
     }
-    // Ctrl+Alt+C 唤醒/收起面板；Ctrl+Alt+Space 语音进出（用户 2026-12-15 定，
-    // 输入框提示同步）；Ctrl+Alt+V 保留为语音进出备选
-    let summon = Shortcut::new(
-        Some(Modifiers::CONTROL | Modifiers::ALT),
-        Code::KeyC,
-    );
-    let voice = Shortcut::new(
+    // 状态机：Space 面板侧、V 语音侧（见 next_state）；Ctrl+Alt+C 已移除
+    let space_key = Shortcut::new(
         Some(Modifiers::CONTROL | Modifiers::ALT),
         Code::Space,
     );
-    let voice_alt = Shortcut::new(
+    let v_key = Shortcut::new(
         Some(Modifiers::CONTROL | Modifiers::ALT),
         Code::KeyV,
     );
@@ -438,10 +520,10 @@ pub fn run() {
                     if event.state() != ShortcutState::Pressed {
                         return;
                     }
-                    if shortcut == &summon {
-                        toggle_window(app, "main");
-                    } else if shortcut == &voice || shortcut == &voice_alt {
-                        toggle_voice(app);
+                    if shortcut == &space_key {
+                        handle_shortcut_key(app, ShortcutKey::Space);
+                    } else if shortcut == &v_key {
+                        handle_shortcut_key(app, ShortcutKey::V);
                     }
                 })
                 .build(),
@@ -485,22 +567,16 @@ pub fn run() {
                 Err(e) => eprintln!("[core] {e}"),
             }
             spawn_watchdog(handle.clone(), gate_info);
-            let summon = Shortcut::new(
-                Some(Modifiers::CONTROL | Modifiers::ALT),
-                Code::KeyC,
-            );
-            let voice = Shortcut::new(
+            let space_key = Shortcut::new(
                 Some(Modifiers::CONTROL | Modifiers::ALT),
                 Code::Space,
             );
-            let voice_alt = Shortcut::new(
+            let v_key = Shortcut::new(
                 Some(Modifiers::CONTROL | Modifiers::ALT),
                 Code::KeyV,
             );
-            // Ctrl+Alt+C 唤醒/收起；Ctrl+Alt+Space / Ctrl+Alt+V 语音进出
-            let _ = handle.global_shortcut().register(summon);
-            let _ = handle.global_shortcut().register(voice);
-            let _ = handle.global_shortcut().register(voice_alt);
+            let _ = handle.global_shortcut().register(space_key);
+            let _ = handle.global_shortcut().register(v_key);
             dock_panel(&handle);
             Ok(())
         })

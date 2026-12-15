@@ -576,7 +576,7 @@ function Settings() {
 
 /* ---------------------------------------------------------- 语音圆形窗
    纯黑圆、无文字、隐形 X（鼠标靠近才显示）；退出：点 X 或
-   Ctrl+Alt+Space / Ctrl+Alt+V（全局快捷键由 Tauri 壳注册）。 */
+   Ctrl+Alt+Space / Ctrl+Alt+V 状态机（全局快捷键由 Tauri 壳注册）。 */
 function VoiceWindow() {
   const { state } = useCoreState();
   const [orbState, setOrbState] = useState("listening");
