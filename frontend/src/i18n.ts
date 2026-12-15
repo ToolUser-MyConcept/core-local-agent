@@ -90,6 +90,7 @@ const STRINGS: Record<string, Record<Lang, string>> = {
   deep_perception: { zh: "深度感知", en: "Deep perception" },
   mouse_battery: { zh: "鼠标", en: "Mouse" },
   keyboard_battery: { zh: "键盘", en: "Keyboard" },
+  battery_unavailable: { zh: "不可用", en: "n/a" },
   screen_perception: { zh: "屏幕感知", en: "Screen perception" },
   perception_none: { zh: "暂无最近活动记录", en: "No recent activity yet" },
   suggest_what_doing: { zh: "我刚才在做什么？", en: "What was I just doing?" },

@@ -582,12 +582,51 @@ pub fn boot_id() -> String {
     fmt_local(boot_epoch(), "%Y%m%d_%H%M")
 }
 
+/// 开机会话判定（2026-12-15 用户要求：每次电脑重启新开会话，
+/// 不续上次开机上下文；历史记录保留可查）。
+/// 会话文件本来就按开机时刻命名、上下文只注入本次开机文件；
+/// 这里再加一层标记文件把判定钉死：boot_session.json 记录
+/// {boot_epoch, session_id}。同一次开机内重启 Core 时算出的
+/// 开机时刻与标记差 <180 秒 → 沿用同一 session_id（不丢当前
+/// 会话，也抗系统时钟微调跨分钟边界）；电脑重启后开机时刻
+/// 必然差出上次运行时长 → 新 session_id，旧文件只进历史。
+/// 首次运行无标记时 session_id = 开机时刻，与旧命名一致。
+pub fn boot_session_id_at(paths: &Paths, epoch: f64) -> String {
+    let marker = paths.agent_dir.join("boot_session.json");
+    if let Ok(text) = std::fs::read_to_string(&marker) {
+        if let Ok(v) = serde_json::from_str::<Value>(&text) {
+            let stored_epoch = v.get("boot_epoch").and_then(|x| x.as_f64());
+            let stored_id = v
+                .get("session_id")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+            if let Some(se) = stored_epoch {
+                if !stored_id.is_empty() && (epoch - se).abs() < 180.0 {
+                    return stored_id;
+                }
+            }
+        }
+    }
+    let id = fmt_local(epoch, "%Y%m%d_%H%M");
+    let _ = std::fs::create_dir_all(&paths.agent_dir);
+    let _ = std::fs::write(
+        &marker,
+        json!({"boot_epoch": epoch, "session_id": id}).to_string(),
+    );
+    id
+}
+
+pub fn boot_session_id(paths: &Paths) -> String {
+    boot_session_id_at(paths, boot_epoch())
+}
+
 fn sessions_dir(paths: &Paths) -> PathBuf {
     paths.agent_dir.join("sessions")
 }
 
 fn current_session_path(paths: &Paths) -> PathBuf {
-    sessions_dir(paths).join(format!("{}.jsonl", boot_id()))
+    sessions_dir(paths).join(format!("{}.jsonl", boot_session_id(paths)))
 }
 
 fn migrate_legacy(paths: &Paths) {
@@ -709,7 +748,7 @@ pub fn session_grouped_messages(paths: &Paths) -> Value {
 /// [(session_id, records)]，当前会话置顶，其余名字倒序。
 pub fn session_list(paths: &Paths) -> Vec<(String, Vec<Value>)> {
     migrate_legacy(paths);
-    let cur = format!("{}.jsonl", boot_id());
+    let cur = format!("{}.jsonl", boot_session_id(paths));
     let mut names: Vec<String> = std::fs::read_dir(sessions_dir(paths))
         .map(|rd| {
             rd.filter_map(|e| e.ok())
@@ -735,8 +774,8 @@ pub fn session_list(paths: &Paths) -> Vec<(String, Vec<Value>)> {
         .collect()
 }
 
-pub fn session_label(sid: &str) -> String {
-    if sid == boot_id() {
+pub fn session_label(paths: &Paths, sid: &str) -> String {
+    if sid == boot_session_id(paths) {
         return "本次开机".into();
     }
     if sid == "legacy" {
@@ -1404,5 +1443,38 @@ mod tests {
         let msgs = session_current_messages(&p);
         assert_eq!(msgs.len(), 2);
         assert_eq!(msgs[0]["content"], "你好");
+    }
+
+    #[test]
+    fn boot_session_new_after_reboot_same_within_boot() {
+        // 模拟开机标识变化：同一开机时刻（±时钟微调）沿用会话，
+        // 电脑重启后开机时刻跳变 → 新会话，旧对话只进历史分组。
+        let p = tmp_paths("bootsess");
+        let boot1 = now_ts() - 3600.0;
+        let id1 = boot_session_id_at(&p, boot1);
+        assert_eq!(boot_session_id_at(&p, boot1 + 30.0), id1);
+        assert_eq!(boot_session_id_at(&p, boot1 - 120.0), id1);
+        // 本次开机聊一轮，写入 id1 会话文件
+        let dir = sessions_dir(&p);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(format!("{id1}.jsonl")),
+            "{\"ts\":\"2026-12-15 10:00:00\",\"q\":\"上次开机的问题\",\"a\":\"答\"}\n",
+        )
+        .unwrap();
+        // 模拟重启：新开机时刻 = 现在
+        let id2 = boot_session_id_at(&p, now_ts());
+        assert_ne!(id2, id1);
+        // 当前会话为空（不续上下文），历史分组仍能查到旧对话
+        assert!(read_session(&dir.join(format!("{id2}.jsonl"))).is_empty());
+        let g = session_grouped_messages(&p);
+        let all: Vec<String> = ["today", "yesterday", "earlier"]
+            .iter()
+            .flat_map(|k| g[k].as_array().unwrap().iter())
+            .map(|m| m["content"].as_str().unwrap_or("").to_string())
+            .collect();
+        assert!(all.iter().any(|c| c == "上次开机的问题"));
+        // 同一次开机内再重启 Core：仍沿用 id2
+        assert_eq!(boot_session_id_at(&p, now_ts() + 10.0), id2);
     }
 }

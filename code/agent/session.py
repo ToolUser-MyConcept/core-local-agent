@@ -32,8 +32,31 @@ def boot_id(epoch=None):
     return dt.strftime("%Y%m%d_%H%M")
 
 
+def boot_session_id(epoch=None):
+    """开机会话判定（与 Rust 脑子同一标记文件 boot_session.json）：
+    同一次开机内重启 Core 沿用同一 session_id；电脑重启后开机
+    时刻跳变 → 新会话，旧对话只进历史、不注入上下文。"""
+    epoch = boot_epoch() if epoch is None else epoch
+    marker = os.path.join(config.AGENT_DIR, "boot_session.json")
+    try:
+        with open(marker, encoding="utf-8") as f:
+            v = json.load(f)
+        if abs(epoch - float(v["boot_epoch"])) < 180 and v.get("session_id"):
+            return str(v["session_id"])
+    except Exception:
+        pass
+    sid = boot_id(epoch)
+    try:
+        os.makedirs(config.AGENT_DIR, exist_ok=True)
+        with open(marker, "w", encoding="utf-8") as f:
+            json.dump({"boot_epoch": epoch, "session_id": sid}, f)
+    except Exception:
+        pass
+    return sid
+
+
 def current_path():
-    return os.path.join(SESSIONS_DIR, boot_id() + ".jsonl")
+    return os.path.join(SESSIONS_DIR, boot_session_id() + ".jsonl")
 
 
 def _migrate_legacy():
@@ -108,7 +131,7 @@ def list_sessions():
 
 
 def session_label(sid):
-    if sid == boot_id():
+    if sid == boot_session_id():
         return "本次开机"
     if sid == "legacy":
         return "更早的历史"

@@ -63,7 +63,7 @@ def _save_state(st):
 def _pending_sessions(state):
     """上次提炼之后、且不是当前开机的会话。"""
     done = set(state.get("distilled") or [])
-    cur = session.boot_id()
+    cur = session.boot_session_id()
     out = []
     for sid, path, records in session.list_sessions():
         if sid == cur or sid in done or not records:
@@ -165,7 +165,7 @@ def _apply(result):
 def maybe_run(cfg, llm, force=False):
     """每开机最多一次。返回状态字符串，方便测试与日志。"""
     state = _load_state()
-    cur = session.boot_id()
+    cur = session.boot_session_id()
     if not force and state.get("last_boot") == cur:
         return "skip: 本次开机已提炼"
     pending = _pending_sessions(state)

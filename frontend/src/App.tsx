@@ -130,7 +130,10 @@ function Panel() {
   });
   const [histTab, setHistTab] = useState<HistTab>("today");
   const [view, setView] = useState<"chat" | "history">("chat");
-  const msgs = view === "history" ? groups[histTab] : groups.today;
+  // 主聊天区只显示本次开机会话（/history 的 messages）；上次开机的
+  // 对话只在聊天记录页按日期分组查看，重启后不续聊、不占上下文。
+  const [current, setCurrent] = useState<Msg[]>([]);
+  const msgs = view === "history" ? groups[histTab] : current;
   const [input, setInput] = useState("");
   const [status, setStatus] = useState("");
   const [busy, setBusy] = useState(false);
@@ -151,14 +154,13 @@ function Panel() {
             text: m.content ?? "",
             date: m.date,
           }));
+        setCurrent(conv(h?.messages));
         if (h?.groups) {
           setGroups({
             today: conv(h.groups.today),
             yesterday: conv(h.groups.yesterday),
             earlier: conv(h.groups.earlier),
           });
-        } else {
-          setGroups((g) => ({ ...g, today: conv(h?.messages) }));
         }
       })
       .catch(() => {});
@@ -211,6 +213,7 @@ function Panel() {
     if (!text || busy) return;
     setInput("");
     setHistTab("today");
+    setCurrent((m) => [...m, { role: "user", text }]);
     setGroups((g) => ({ ...g, today: [...g.today, { role: "user", text }] }));
     setBusy(true);
     setOrbState("thinking");
@@ -220,6 +223,7 @@ function Panel() {
       for (;;) {
         const rec = await api.job(job);
         if (rec.status === "done") {
+          setCurrent((m) => [...m, { role: "assistant", text: rec.answer }]);
           setGroups((g) => ({
             ...g,
             today: [...g.today, { role: "assistant", text: rec.answer }],
@@ -227,6 +231,7 @@ function Panel() {
           break;
         }
         if (rec.status === "error") {
+          setCurrent((m) => [...m, { role: "system", text: rec.error }]);
           setGroups((g) => ({
             ...g,
             today: [...g.today, { role: "system", text: rec.error }],
@@ -236,12 +241,11 @@ function Panel() {
         await new Promise((r) => setTimeout(r, 500));
       }
     } catch (err) {
+      const errText = err instanceof Error ? err.message : String(err);
+      setCurrent((m) => [...m, { role: "system", text: errText }]);
       setGroups((g) => ({
         ...g,
-        today: [
-          ...g.today,
-          { role: "system", text: err instanceof Error ? err.message : String(err) },
-        ],
+        today: [...g.today, { role: "system", text: errText }],
       }));
     } finally {
       setBusy(false);
@@ -362,8 +366,18 @@ function Panel() {
         </span>
       </header>
       <div className="battery-row" data-tauri-drag-region>
-        <span>🖱 {t("mouse_battery", lang)} --%</span>
-        <span>⌨ {t("keyboard_battery", lang)} --%</span>
+        <span title={state?.batteries?.mouse?.name ?? ""}>
+          🖱 {t("mouse_battery", lang)}{" "}
+          {state?.batteries?.mouse
+            ? `${state.batteries.mouse.percent}%`
+            : t("battery_unavailable", lang)}
+        </span>
+        <span title={state?.batteries?.keyboard?.name ?? ""}>
+          ⌨ {t("keyboard_battery", lang)}{" "}
+          {state?.batteries?.keyboard
+            ? `${state.batteries.keyboard.percent}%`
+            : t("battery_unavailable", lang)}
+        </span>
       </div>
       {view === "history" ? (
         <>

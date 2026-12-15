@@ -22,6 +22,10 @@ export interface CoreState {
   perception?: string;
   perception_suggestions?: string[];
   reply_suggestions?: string[];
+  batteries?: {
+    mouse: { percent: number; name: string } | null;
+    keyboard: { percent: number; name: string } | null;
+  };
 }
 
 export interface CoreEvent {

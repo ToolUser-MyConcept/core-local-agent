@@ -6,6 +6,7 @@
 //! 桥，语音转写委托回本脑子问答（voice_mode），状态事件回推本服务；
 //! Python 旧脑子代码保留可回滚（不设 CORE_BRAIN_URL 即旧行为）。
 
+pub mod battery;
 pub mod llm;
 pub mod mcp;
 pub mod store;
@@ -153,6 +154,7 @@ impl BrainService {
         let perception_suggestions =
             self.current_suggestions("perception", &cfg, Some(&perception));
         let reply_suggestions = self.current_suggestions("reply", &cfg, None);
+        let batteries = battery::batteries_cached();
         json!({
             "provider_label": label,
             "provider": store::cfg_str(&cfg, "provider"),
@@ -172,6 +174,7 @@ impl BrainService {
             "perception": perception,
             "perception_suggestions": perception_suggestions,
             "reply_suggestions": reply_suggestions,
+            "batteries": batteries,
         })
     }
 
@@ -913,7 +916,7 @@ impl BrainService {
             .and_then(|t| serde_json::from_str::<Value>(&t).ok())
             .and_then(|v| v.as_object().cloned())
             .unwrap_or_default();
-        let cur = store::boot_id();
+        let cur = store::boot_session_id(&self.paths);
         if !force && state.get("last_boot").and_then(|v| v.as_str()) == Some(cur.as_str()) {
             return "skip: 本次开机已提炼".into();
         }
@@ -1176,7 +1179,7 @@ fn distill_build_input(
     for (sid, records) in pending {
         parts.push(format!(
             "## 会话 {}（{} 轮）",
-            store::session_label(sid),
+            store::session_label(paths, sid),
             records.len()
         ));
         let start = records.len().saturating_sub(30);
