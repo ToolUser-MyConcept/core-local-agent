@@ -416,11 +416,17 @@ pub fn run() {
         }
         return;
     }
+    // Ctrl+Alt+C 唤醒/收起面板；Ctrl+Alt+Space 语音进出（用户 2026-12-15 定，
+    // 输入框提示同步）；Ctrl+Alt+V 保留为语音进出备选
     let summon = Shortcut::new(
+        Some(Modifiers::CONTROL | Modifiers::ALT),
+        Code::KeyC,
+    );
+    let voice = Shortcut::new(
         Some(Modifiers::CONTROL | Modifiers::ALT),
         Code::Space,
     );
-    let voice = Shortcut::new(
+    let voice_alt = Shortcut::new(
         Some(Modifiers::CONTROL | Modifiers::ALT),
         Code::KeyV,
     );
@@ -433,18 +439,8 @@ pub fn run() {
                         return;
                     }
                     if shortcut == &summon {
-                        // 语音窗开着时 Ctrl+Alt+空格 = 退出语音（v1 规格），
-                        // 否则唤醒/收起面板
-                        let voice_visible = app
-                            .get_webview_window("voice")
-                            .and_then(|w| w.is_visible().ok())
-                            .unwrap_or(false);
-                        if voice_visible {
-                            toggle_voice(app);
-                        } else {
-                            toggle_window(app, "main");
-                        }
-                    } else if shortcut == &voice {
+                        toggle_window(app, "main");
+                    } else if shortcut == &voice || shortcut == &voice_alt {
                         toggle_voice(app);
                     }
                 })
@@ -491,16 +487,20 @@ pub fn run() {
             spawn_watchdog(handle.clone(), gate_info);
             let summon = Shortcut::new(
                 Some(Modifiers::CONTROL | Modifiers::ALT),
-                Code::Space,
+                Code::KeyC,
             );
             let voice = Shortcut::new(
                 Some(Modifiers::CONTROL | Modifiers::ALT),
+                Code::Space,
+            );
+            let voice_alt = Shortcut::new(
+                Some(Modifiers::CONTROL | Modifiers::ALT),
                 Code::KeyV,
             );
-            // Ctrl+Alt+Space 唤醒/收起；Ctrl+Alt+V 语音进出
-            // （Ctrl+Alt+空格与唤醒键同键，语音窗内由同一键退出见前端说明）
+            // Ctrl+Alt+C 唤醒/收起；Ctrl+Alt+Space / Ctrl+Alt+V 语音进出
             let _ = handle.global_shortcut().register(summon);
             let _ = handle.global_shortcut().register(voice);
+            let _ = handle.global_shortcut().register(voice_alt);
             dock_panel(&handle);
             Ok(())
         })

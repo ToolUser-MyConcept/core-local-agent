@@ -50,6 +50,35 @@ class MemoryCandidates(unittest.TestCase):
         self.assertEqual(before, self._hash())
         self.assertEqual(len(candidates.list_all()), 1)
 
+    def test_category_and_legacy_default(self):
+        rec = candidates.add("projects.md", "分类条目", source="测试",
+                             category="工作类")
+        self.assertEqual(rec["category"], "工作类")
+        bad = candidates.add("projects.md", "非法分类条目", source="测试",
+                             category="不存在的类")
+        self.assertEqual(bad["category"], "其他")
+        # 旧候选无 category 字段：list_all 归其他
+        import json
+        with open(candidates.CANDIDATE_PATH, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"id": "legacy1", "ts": "2026-12-15 08:07:58",
+                                "target": "daily/2026-12-15.md",
+                                "text": "旧格式候选", "source": "自动提炼 distill",
+                                "evidence": ""}, ensure_ascii=False) + "\n")
+        legacy = [c for c in candidates.list_all() if c["id"] == "legacy1"]
+        self.assertEqual(legacy[0]["category"], "其他")
+
+    def test_distill_items_categorized(self):
+        n = distill._apply({"items": [
+            {"category": "游戏类", "file": "profile.md", "text": "游戏分类条目"},
+            {"category": "用户兴趣类", "file": "profile.md", "text": "兴趣分类条目"},
+            {"category": "乱填", "file": "daily", "text": "日常归其他条目"},
+        ]})
+        self.assertEqual(n, 3)
+        cats = {c["text"]: c["category"] for c in candidates.list_all()}
+        self.assertEqual(cats["游戏分类条目"], "游戏类")
+        self.assertEqual(cats["兴趣分类条目"], "用户兴趣类")
+        self.assertEqual(cats["日常归其他条目"], "其他")
+
     def test_confirm_writes_formal(self):
         rec = candidates.add("profile.md", "确认后条目", source="测试")
         ok, _ = candidates.confirm(rec["id"])

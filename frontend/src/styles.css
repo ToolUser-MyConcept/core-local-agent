@@ -111,6 +111,11 @@ input:focus, textarea:focus { border-color: #7fc4ff; }
   display: flex; justify-content: space-between; align-items: center; gap: 12px;
   font-size: 14px;
 }
+.cand-toggle {
+  display: flex; justify-content: space-between; align-items: center;
+  width: 100%; padding: 10px 12px; font-size: 14px; text-align: left;
+}
+.cand-tabs button { padding: 5px 10px; font-size: 12.5px; }
 .cand {
   padding: 10px; border-radius: 10px;
   background: rgba(0, 0, 0, 0.25);

@@ -33,6 +33,7 @@ export interface Candidate {
   text: string;
   source: string;
   evidence: string;
+  category?: string;
 }
 
 let base = "";

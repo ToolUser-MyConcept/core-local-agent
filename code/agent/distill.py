@@ -104,27 +104,47 @@ def _build_input(pending, cfg=None):
 
 PROMPT = """你是记忆整理员。下面是用户上次开机和管家的对话记录与活动概览。
 提炼成 JSON，只输出 JSON，不要解释：
-{"daily": "一段 100 字以内的当日小结：用户主要在做什么、有什么进展或卡点",
- "facts": [{"file": "profile.md 或 projects.md 或 machine.md",
-            "text": "一条长期有价值的事实（偏好/项目状态/常用路径），一句话"}]}
-规则：facts 最多 5 条，只记确定事实，不猜测；没有就给空数组。
-profile.md=用户偏好习惯，projects.md=项目状态，machine.md=电脑与工具配置。"""
+{"items": [{"category": "工作类/游戏类/用户兴趣类/日常类/其他 之一",
+            "file": "profile.md 或 projects.md 或 machine.md 或 daily",
+            "text": "一条有明确证据的事实或进展，一句话"}]}
+分类：工作类=学习/工作/项目进展与卡点；游戏类=游戏相关；用户兴趣类=长期偏好与兴趣；
+日常类=日常事务与生活安排；其他=以上都不贴合。
+规则（严格）：
+- 最多 8 条，按类别分点；没有证据的类别不要硬凑，宁缺毋滥，没有就给空数组。
+- 只记记录里明确出现的内容，不猜测、不补全；地点、天气、时间、人物以记录原文为准，
+  记录没写就不要写，绝不脑补（例如没写城市就不要写任何城市名）。
+- 活动概览只有应用与窗口标题时，只能概括到该证据能支撑的程度，不推断具体做了什么。
+- 长期偏好/习惯进 profile.md，项目状态进 projects.md，电脑与工具配置进 machine.md，
+  当日小结类进 daily。"""
 
 
 def _apply(result):
-    """P0-03：提炼结果只写待审核候选，不直接进正式记忆/daily。"""
+    """P0-03：提炼结果只写待审核候选，不直接进正式记忆/daily。
+
+    新格式 items（带 category）；兼容旧格式 daily + facts（无类别归其他，
+    daily 归日常类）。"""
     today = datetime.date.today().isoformat()
     added = 0
+    items = []
+    for it in result.get("items") or []:
+        if isinstance(it, dict):
+            items.append((it.get("file"), it.get("text"), it.get("category")))
     daily = str(result.get("daily", "")).strip()
     if daily:
-        if candidates.add("daily/%s.md" % today, daily,
-                          source="自动提炼 distill",
-                          evidence="上次开机对话与活动概览提炼"):
-            added += 1
+        items.append(("daily", daily, "日常类"))
     for fact in result.get("facts") or []:
-        name = str(fact.get("file", ""))
-        text = str(fact.get("text", "")).strip()
-        if name not in ("profile.md", "projects.md", "machine.md") or not text:
+        if isinstance(fact, dict):
+            items.append((fact.get("file"), fact.get("text"),
+                          fact.get("category")))
+    for name, raw_text, category in items[:8]:
+        text = str(raw_text or "").strip()
+        name = str(name or "").strip()
+        if name == "daily":
+            name = "daily/%s.md" % today
+        if name not in ("profile.md", "projects.md", "machine.md") and not (
+                name.startswith("daily/") and name.endswith(".md")):
+            continue
+        if not text:
             continue
         # 去重：正式记忆或已有候选里已有核心片段就不重复记
         core = text[:24]
@@ -137,10 +157,10 @@ def _apply(result):
                 core in str(c.get("text", "")) for c in candidates.list_all())):
             continue
         if candidates.add(name, text, source="自动提炼 distill",
-                          evidence="上次开机对话与活动概览提炼"):
+                          evidence="上次开机对话与活动概览提炼",
+                          category=category):
             added += 1
     return added
-
 
 def maybe_run(cfg, llm, force=False):
     """每开机最多一次。返回状态字符串，方便测试与日志。"""

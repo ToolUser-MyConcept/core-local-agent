@@ -17,13 +17,19 @@ CANDIDATE_DIR = os.path.join(config.MEMORY_DIR, "待审核")
 CANDIDATE_PATH = os.path.join(CANDIDATE_DIR, "candidates.jsonl")
 _LOCK = threading.Lock()
 _ALLOWED_TARGETS = ("MEMORY.md", "profile.md", "projects.md", "machine.md")
+CATEGORIES = ("工作类", "游戏类", "用户兴趣类", "日常类", "其他")
+
+
+def normalize_category(category):
+    category = str(category or "").strip()
+    return category if category in CATEGORIES else "其他"
 
 
 def _now():
     return datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
-def add(target, text, source, evidence=""):
+def add(target, text, source, evidence="", category="其他"):
     """写一条候选。target 为正式记忆文件名或 daily/YYYY-MM-DD.md。"""
     target = str(target or "").replace("\\", "/").strip()
     text = str(text or "").strip()
@@ -39,6 +45,7 @@ def add(target, text, source, evidence=""):
         "text": text[:2000],
         "source": str(source or "未知来源")[:200],
         "evidence": str(evidence or "")[:500],
+        "category": normalize_category(category),
     }
     with _LOCK:
         os.makedirs(CANDIDATE_DIR, exist_ok=True)
@@ -56,7 +63,10 @@ def list_all():
                 if not line:
                     continue
                 try:
-                    out.append(json.loads(line))
+                    rec = json.loads(line)
+                    if isinstance(rec, dict):
+                        rec["category"] = normalize_category(rec.get("category"))
+                        out.append(rec)
                 except Exception:
                     continue
     except FileNotFoundError:

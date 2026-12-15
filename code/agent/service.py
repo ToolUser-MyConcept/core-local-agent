@@ -163,8 +163,8 @@ class CoreService:
                 privacy.collection_enabled(cfg),
             "candidates": len(candidates.list_all()),
             "voice_state": self.voice_state,
-            "hotkey": cfg.get("hotkey", "Ctrl+Alt+Space"),
-            "voice_hotkey": cfg.get("voice_hotkey", "Ctrl+Alt+V"),
+            "hotkey": cfg.get("hotkey", "Ctrl+Alt+C"),
+            "voice_hotkey": cfg.get("voice_hotkey", "Ctrl+Alt+Space"),
             "budget": budget_snap,
             "retention_text": privacy.RETENTION_TEXT,
         }

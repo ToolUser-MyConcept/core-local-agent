@@ -217,17 +217,11 @@ function Panel() {
     await api.approve(id, approved).catch(() => {});
   };
 
-  const enterVoice = async () => {
-    await showWindow("voice");
-    await api.voiceStart().catch(() => {});
-  };
-
   return (
     <div className="panel">
       <header className="topbar" data-tauri-drag-region>
         <span className="title">{t("app_name", lang)}</span>
         <span className="topbar-actions">
-          <button onClick={enterVoice} title={t("voice", lang)}>◉</button>
           <button onClick={() => showWindow("settings")} title={t("settings", lang)}>⚙</button>
           <button onClick={hideSelf} title="Esc">×</button>
         </span>
@@ -259,9 +253,6 @@ function Panel() {
               send();
             } else if (e.key === "Escape") {
               hideSelf();
-            } else if (e.key === " " && input === "") {
-              e.preventDefault();
-              enterVoice();
             }
           }}
         />
@@ -298,6 +289,8 @@ function Settings() {
   const [keyMsg, setKeyMsg] = useState("");
   const [verifying, setVerifying] = useState(false);
   const [cands, setCands] = useState<Candidate[]>([]);
+  const [candsOpen, setCandsOpen] = useState(false);
+  const [candCat, setCandCat] = useState("全部");
   const [modelInput, setModelInput] = useState("");
   const [autostart, setAutostart] = useState<boolean | null>(null);
   useEffect(() => {
@@ -455,27 +448,79 @@ function Settings() {
       </section>
 
       <section className="card">
-        <h2>
-          {t("candidates", lang)}（{cands.length}）
-        </h2>
-        <p className="note">{t("candidates_note", lang)}</p>
-        {cands.length === 0 && <p className="note">{t("candidates_empty", lang)}</p>}
-        {cands.map((c) => (
-          <div key={c.id} className="cand">
-            <p>{c.text}</p>
-            <p className="note">
-              {c.ts} · {c.source} → {c.target}
-            </p>
-            <div className="row">
-              <button onClick={() => decideCand(c.id, false)}>
-                {t("discard", lang)}
-              </button>
-              <button className="primary" onClick={() => decideCand(c.id, true)}>
-                {t("confirm", lang)}
-              </button>
+        <button
+          className="cand-toggle"
+          onClick={() => setCandsOpen((v) => !v)}
+          aria-expanded={candsOpen}
+        >
+          <span>
+            {t(candsOpen ? "candidates_close" : "candidates_open", lang)}（
+            {cands.length}）
+          </span>
+          <span>{candsOpen ? "▾" : "▸"}</span>
+        </button>
+        {candsOpen && (
+          <>
+            <div className="seg cand-tabs">
+              {(
+                [
+                  ["全部", "cat_all"],
+                  ["工作类", "cat_work"],
+                  ["游戏类", "cat_game"],
+                  ["用户兴趣类", "cat_interest"],
+                  ["日常类", "cat_daily"],
+                  ["其他", "cat_other"],
+                ] as const
+              ).map(([cat, key]) => {
+                const n =
+                  cat === "全部"
+                    ? cands.length
+                    : cands.filter(
+                        (c) => (c.category || "其他") === cat,
+                      ).length;
+                return (
+                  <button
+                    key={cat}
+                    className={candCat === cat ? "on" : ""}
+                    onClick={() => setCandCat(cat)}
+                  >
+                    {t(key, lang)}（{n}）
+                  </button>
+                );
+              })}
             </div>
-          </div>
-        ))}
+            <p className="note">{t("candidates_note", lang)}</p>
+            {cands.filter(
+              (c) => candCat === "全部" || (c.category || "其他") === candCat,
+            ).length === 0 && (
+              <p className="note">{t("candidates_empty", lang)}</p>
+            )}
+            {cands
+              .filter(
+                (c) =>
+                  candCat === "全部" || (c.category || "其他") === candCat,
+              )
+              .map((c) => (
+                <div key={c.id} className="cand">
+                  <p>{c.text}</p>
+                  <p className="note">
+                    {c.category || "其他"} · {c.ts} · {c.source} → {c.target}
+                  </p>
+                  <div className="row">
+                    <button onClick={() => decideCand(c.id, false)}>
+                      {t("discard", lang)}
+                    </button>
+                    <button
+                      className="primary"
+                      onClick={() => decideCand(c.id, true)}
+                    >
+                      {t("confirm", lang)}
+                    </button>
+                  </div>
+                </div>
+              ))}
+          </>
+        )}
       </section>
 
       <section className="card">
@@ -531,7 +576,7 @@ function Settings() {
 
 /* ---------------------------------------------------------- 语音圆形窗
    纯黑圆、无文字、隐形 X（鼠标靠近才显示）；退出：点 X 或
-   Ctrl+Alt+V / Ctrl+Alt+空格（全局快捷键由 Tauri 壳注册）。 */
+   Ctrl+Alt+Space / Ctrl+Alt+V（全局快捷键由 Tauri 壳注册）。 */
 function VoiceWindow() {
   const { state } = useCoreState();
   const [orbState, setOrbState] = useState("listening");

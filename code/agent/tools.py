@@ -275,12 +275,12 @@ def read_memory(name="MEMORY.md"):
     return read_file(path)
 
 
-def append_memory(name, text, source="模型 append_memory", evidence=""):
+def append_memory(name, text, source="模型 append_memory", evidence="", category="其他"):
     """记忆候选制：只写待审核候选，用户确认后才进正式记忆（P0-03）。"""
     name = str(name or "").replace("\\", "/")
     if not name.lower().endswith(".md"):
         return "拒绝：只允许写 .md 文件"
-    rec = candidates.add(name, text, source, evidence)
+    rec = candidates.add(name, text, source, evidence, category=category)
     if not rec:
         return "拒绝：内容为空"
     executor.audit("append_memory_candidate", "%s: %s" % (name, str(text)[:200]),
@@ -499,10 +499,13 @@ TOOLS = [
             "properties": {
                 "name": {"type": "string", "description": "记忆文件名，如 profile.md"},
                 "text": {"type": "string", "description": "要追加的内容"},
+                "category": {"type": "string",
+                             "enum": ["工作类", "游戏类", "用户兴趣类", "日常类", "其他"],
+                             "description": "候选分类，默认其他"},
             },
             "required": ["name", "text"],
         },
-        "fn": lambda a: append_memory(a.get("name"), a.get("text")),
+        "fn": lambda a: append_memory(a.get("name"), a.get("text"), category=a.get("category")),
     },
     {
         "name": "web_search",
