@@ -490,12 +490,15 @@ impl BrainService {
         let Some((key, _)) = self.suggestion_context(kind, cfg, perception) else {
             return Vec::new();
         };
+        let want = suggest_count(kind);
         let inner = self.suggest.lock().unwrap();
         if let Some(chips) = inner.cache.get(&key) {
-            return chips.clone();
+            return chips.iter().take(want).cloned().collect();
         }
         match inner.current.get(kind) {
-            Some((k, chips)) if *k == key => chips.clone(),
+            Some((k, chips)) if *k == key => {
+                chips.iter().take(want).cloned().collect()
+            }
             _ => Vec::new(),
         }
     }
@@ -511,7 +514,9 @@ impl BrainService {
         let interval = store::cfg_i64(&cfg, "suggest_min_interval_secs", 180).max(0) as f64;
         {
             let mut inner = self.suggest.lock().unwrap();
-            if let Some(chips) = inner.cache.get(&key).cloned() {
+            if let Some(cached) = inner.cache.get(&key).cloned() {
+                let chips: Vec<String> =
+                    cached.into_iter().take(suggest_count(kind)).collect();
                 inner.current.insert(kind.into(), (key, chips.clone()));
                 return json!({"kind": kind, "suggestions": chips, "source": "cache"});
             }
@@ -547,7 +552,7 @@ impl BrainService {
     ) {
         let lang_en = store::cfg_str(cfg, "language") == "en";
         let system = if kind == "perception" {
-            "你是桌面智能体的快捷对话生成器。根据用户当前屏幕活动，生成 3 条他最可能想对智能体说的话：贴合当前场景、具体、可直接执行或追问，每条不超过 24 字，第一人称口吻。不要泛泛的「总结一下」。只输出 JSON 数组，如 [\"…\",\"…\",\"…\"]，不要解释。"
+            "你是桌面智能体的快捷对话生成器。根据用户当前屏幕活动，生成 2 条他最可能想对智能体说的话：贴合当前场景、具体、可直接执行或追问，每条不超过 24 字，第一人称口吻。不要泛泛的「总结一下」。只输出 JSON 数组，如 [\"…\",\"…\"]，不要解释。"
         } else {
             "你是桌面智能体的快捷回复生成器。根据刚结束的一轮问答，生成 3 条用户最可能接着说的话：贴合上文、具体，每条不超过 24 字，第一人称口吻。只输出 JSON 数组，如 [\"…\",\"…\",\"…\"]，不要解释。"
         };
@@ -570,12 +575,12 @@ impl BrainService {
         );
         let chips = reply
             .ok()
-            .map(|r| parse_suggestions(&r.text))
+            .map(|r| parse_suggestions(&r.text, suggest_count(kind)))
             .unwrap_or_default();
         {
             let mut inner = self.suggest.lock().unwrap();
             inner.inflight.remove(kind);
-            if chips.len() == 3 {
+            if chips.len() == suggest_count(kind) {
                 if inner.cache.len() >= SUGGEST_CACHE_KEEP
                     && !inner.cache.contains_key(key)
                 {
@@ -1012,9 +1017,14 @@ fn suggest_key(kind: &str, context: &str, lang: &str, model: &str) -> String {
     format!("{:016x}", h.finish())
 }
 
+/// 每类快捷建议条数：屏幕感知 2 条（占地方少），AI 回复 3 条。
+fn suggest_count(kind: &str) -> usize {
+    if kind == "perception" { 2 } else { 3 }
+}
+
 /// 解析模型输出的建议数组：容忍代码围栏/对象包裹，清洗去重限长，
-/// 不足 3 条返回空（前端回退通用按钮，绝不展示半成品）。
-pub fn parse_suggestions(text: &str) -> Vec<String> {
+/// 不足 want 条返回空（前端回退通用按钮，绝不展示半成品）。
+pub fn parse_suggestions(text: &str, want: usize) -> Vec<String> {
     let mut t = text.trim().to_string();
     if t.starts_with("```") {
         t = t.trim_matches('`').trim().to_string();
@@ -1053,11 +1063,11 @@ pub fn parse_suggestions(text: &str) -> Vec<String> {
         if (2..=40).contains(&n) && !out.contains(&s) {
             out.push(s);
         }
-        if out.len() == 3 {
+        if out.len() == want {
             break;
         }
     }
-    if out.len() == 3 {
+    if out.len() == want {
         out
     } else {
         Vec::new()
@@ -1081,7 +1091,7 @@ fn load_suggestions(paths: &Paths) -> SuggestInner {
                     .iter()
                     .filter_map(|x| x.as_str().map(|s| s.to_string()))
                     .collect();
-                if chips.len() == 3 {
+                if (2..=3).contains(&chips.len()) {
                     inner.cache.insert(k.clone(), chips);
                 }
             }
@@ -1098,7 +1108,7 @@ fn load_suggestions(paths: &Paths) -> SuggestInner {
                         .collect()
                 })
                 .unwrap_or_default();
-            if !key.is_empty() && chips.len() == 3 {
+            if !key.is_empty() && (2..=3).contains(&chips.len()) {
                 inner.current.insert(k.clone(), (key, chips));
             }
         }
@@ -1455,17 +1465,25 @@ mod tests {
     #[test]
     fn parse_suggestions_fallback() {
         assert_eq!(
-            parse_suggestions("[\"帮我查这个报错\",\"总结当前页面\",\"下一步怎么做\"]").len(),
+            parse_suggestions("[\"帮我查这个报错\",\"总结当前页面\",\"下一步怎么做\"]", 3).len(),
             3
         );
         assert_eq!(
-            parse_suggestions("```json\n{\"suggestions\":[\"甲问题\",\"乙问题\",\"丙问题\"]}\n```").len(),
+            parse_suggestions("```json\n{\"suggestions\":[\"甲问题\",\"乙问题\",\"丙问题\"]}\n```", 3).len(),
             3
         );
         // 不足 3 条/垃圾输出 -> 空，前端回退通用按钮
-        assert!(parse_suggestions("[\"只有一个\"]").is_empty());
-        assert!(parse_suggestions("不是 JSON").is_empty());
-        assert!(parse_suggestions("[\"重复问题\",\"重复问题\",\"重复问题\"]").is_empty());
+        assert!(parse_suggestions("[\"只有一个\"]", 3).is_empty());
+        assert!(parse_suggestions("不是 JSON", 3).is_empty());
+        assert!(parse_suggestions("[\"重复问题\",\"重复问题\",\"重复问题\"]", 3).is_empty());
+        // 屏幕感知只要 2 条：给 3 条截前 2，给 1 条回退
+        assert_eq!(
+            parse_suggestions("[\"甲问题\",\"乙问题\",\"丙问题\"]", 2),
+            vec!["甲问题".to_string(), "乙问题".to_string()]
+        );
+        assert!(parse_suggestions("[\"只有一个\"]", 2).is_empty());
+        assert_eq!(suggest_count("perception"), 2);
+        assert_eq!(suggest_count("reply"), 3);
     }
 
     #[test]

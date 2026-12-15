@@ -149,6 +149,10 @@ input:focus, textarea:focus { border-color: #7fc4ff; }
   padding: 4px 0; font-size: 13.5px;
 }
 .composer textarea:focus { border: none; }
+.composer textarea::placeholder {
+  color: #cfe4ff; opacity: 1;
+  text-shadow: 0 1px 6px rgba(0, 0, 0, 0.75);
+}
 .composer .send {
   flex: none; width: 40px; height: 40px; border-radius: 50%;
   display: grid; place-items: center; font-size: 17px; color: #fff;

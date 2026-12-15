@@ -260,7 +260,6 @@ function Panel() {
   const genericPerceptionChips = [
     t("suggest_what_doing", lang),
     t("suggest_summarize", lang),
-    t("suggest_next", lang),
   ];
   const genericReplyChips = [
     t("reply_expand", lang),
@@ -270,8 +269,8 @@ function Panel() {
   // AI 快捷建议：后端按场景生成/缓存/节流，/state 轮询带回；
   // 未生成或失败时回退通用按钮，不阻塞 UI。
   const perceptionChips =
-    state?.perception_suggestions?.length === 3
-      ? state.perception_suggestions
+    (state?.perception_suggestions?.length ?? 0) >= 2
+      ? state!.perception_suggestions!.slice(0, 2)
       : genericPerceptionChips;
   const aiReplyChips =
     state?.reply_suggestions?.length === 3 ? state.reply_suggestions : null;
