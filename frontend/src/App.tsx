@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  Component,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import {
   api,
   autostartSet,
@@ -137,21 +144,21 @@ function Panel() {
       .history()
       .then((h) => {
         const conv = (
-          arr: { role: string; content: string; date?: string }[],
+          arr?: { role: string; content: string; date?: string }[] | null,
         ): Msg[] =>
-          arr.map((m) => ({
+          (arr ?? []).map((m) => ({
             role: m.role === "user" ? "user" : "assistant",
-            text: m.content,
+            text: m.content ?? "",
             date: m.date,
           }));
-        if (h.groups) {
+        if (h?.groups) {
           setGroups({
-            today: conv(h.groups.today ?? []),
-            yesterday: conv(h.groups.yesterday ?? []),
-            earlier: conv(h.groups.earlier ?? []),
+            today: conv(h.groups.today),
+            yesterday: conv(h.groups.yesterday),
+            earlier: conv(h.groups.earlier),
           });
         } else {
-          setGroups((g) => ({ ...g, today: conv(h.messages) }));
+          setGroups((g) => ({ ...g, today: conv(h?.messages) }));
         }
       })
       .catch(() => {});
@@ -691,6 +698,30 @@ function VoiceWindow() {
   );
 }
 
+/** 渲染崩溃兜底：给重载入口，永不整窗空白（2026-12-15 面板空白教训）。 */
+class ErrorBoundary extends Component<
+  { children: ReactNode },
+  { error: string }
+> {
+  state = { error: "" };
+  static getDerivedStateFromError(e: unknown) {
+    return { error: e instanceof Error ? e.message : String(e) };
+  }
+  render() {
+    if (this.state.error) {
+      return (
+        <div className="panel" style={{ padding: 20, gap: 12 }}>
+          <div>界面出错了：{this.state.error}</div>
+          <button className="primary" onClick={() => location.reload()}>
+            重新加载
+          </button>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
 export default function App() {
   const [route, setRoute] = useState(location.hash);
   useEffect(() => {
@@ -698,7 +729,12 @@ export default function App() {
     addEventListener("hashchange", onHash);
     return () => removeEventListener("hashchange", onHash);
   }, []);
-  if (route.startsWith("#/settings")) return <Settings />;
-  if (route.startsWith("#/voice")) return <VoiceWindow />;
-  return <Panel />;
+  const page = route.startsWith("#/settings") ? (
+    <Settings />
+  ) : route.startsWith("#/voice") ? (
+    <VoiceWindow />
+  ) : (
+    <Panel />
+  );
+  return <ErrorBoundary>{page}</ErrorBoundary>;
 }

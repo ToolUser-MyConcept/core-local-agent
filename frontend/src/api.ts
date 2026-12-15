@@ -41,8 +41,23 @@ let base = "";
 let token = "";
 let gateBase = "";
 let gateToken = "";
+let initPromise: Promise<void> | null = null;
 
-export async function initApi(): Promise<void> {
+export function initApi(): Promise<void> {
+  // 单例：三个窗口/轮询共用同一次初始化，未就绪时所有 call 等它，
+  // 避免 base 为空时相对路径请求打到 tauri.localhost 拿到 HTML 假成功
+  // （2026-12-15 面板空白根因：/state 返回 index.html 被当成空状态，
+  // 随后 /history 的 messages 为 undefined，渲染 .map 崩掉整个面板）。
+  if (!initPromise) {
+    initPromise = doInitApi().catch((e) => {
+      initPromise = null; // 失败不钉死，下次调用重试
+      throw e;
+    });
+  }
+  return initPromise;
+}
+
+async function doInitApi(): Promise<void> {
   const params = new URLSearchParams(location.search);
   if (params.get("port")) {
     base = `http://127.0.0.1:${params.get("port")}`;
@@ -76,14 +91,23 @@ export async function initApi(): Promise<void> {
 }
 
 async function call<T>(method: string, path: string, body?: unknown): Promise<T> {
+  if (!base) await initApi();
   const resp = await fetch(base + path, {
     method,
     headers: { "Content-Type": "application/json", "X-Core-Token": token },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
-  const data = (await resp.json().catch(() => ({}))) as T & { error?: string };
-  if (!resp.ok) throw new Error(data.error ?? `HTTP ${resp.status}`);
-  return data;
+  // 严格 JSON：非 JSON 响应（如误打到静态页返回的 HTML）直接报错，
+  // 不许当成空对象假成功塞给界面。
+  const text = await resp.text();
+  let data: (T & { error?: string }) | null = null;
+  try {
+    data = JSON.parse(text) as T & { error?: string };
+  } catch {
+    throw new Error(`本地服务返回非 JSON（HTTP ${resp.status}）`);
+  }
+  if (!resp.ok) throw new Error(data?.error ?? `HTTP ${resp.status}`);
+  return data as T;
 }
 
 export const api = {
