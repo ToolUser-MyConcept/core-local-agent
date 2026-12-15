@@ -435,7 +435,7 @@ fn restore_voice_position(app: &AppHandle) {
     let (Some(x), Some(y)) = (v["x"].as_i64(), v["y"].as_i64()) else { return };
     let Some(win) = app.get_webview_window("voice") else { return };
     // 保存位置须与任一显示器相交，否则（换屏/拔屏）不恢复，避免窗丢到屏外
-    let size = win.outer_size().unwrap_or(tauri::PhysicalSize::new(234, 234));
+    let size = win.outer_size().unwrap_or(tauri::PhysicalSize::new(156, 156));
     let on_screen = win
         .available_monitors()
         .map(|mons| {
@@ -454,16 +454,20 @@ fn restore_voice_position(app: &AppHandle) {
     }
 }
 
-/// 面板固定右下角（与 v1 一致：宽约 1/4 屏、高 80% 在配置尺寸上近似）。
+/// 面板固定右下角：宽 420 逻辑像素，高占主屏幕高度 80%，对话流占剩余空间。
 fn dock_panel(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
-        if let (Ok(Some(monitor)), Ok(size)) =
-            (win.current_monitor(), win.outer_size())
-        {
+        if let Ok(Some(monitor)) = win.current_monitor() {
+            let scale = monitor.scale_factor();
             let screen = monitor.size();
-            let margin = 16i32;
-            let x = screen.width as i32 - size.width as i32 - margin;
-            let y = screen.height as i32 - size.height as i32 - margin;
+            let logical_h = screen.height as f64 / scale;
+            let height = (logical_h * 0.8).round();
+            let _ = win.set_size(tauri::LogicalSize::new(420.0, height));
+            let margin = (16.0 * scale) as i32;
+            let phys_w = (420.0 * scale).round() as i32;
+            let phys_h = (height * scale).round() as i32;
+            let x = screen.width as i32 - phys_w - margin;
+            let y = screen.height as i32 - phys_h - margin;
             let _ = win.set_position(tauri::PhysicalPosition::new(
                 x.max(0),
                 y.max(0),

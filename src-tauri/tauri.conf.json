@@ -8,7 +8,7 @@
       {
         "alwaysOnTop": true,
         "decorations": false,
-        "height": 760,
+        "height": 854,
         "label": "main",
         "resizable": false,
         "shadow": false,
@@ -39,7 +39,7 @@
       {
         "alwaysOnTop": true,
         "decorations": false,
-        "height": 234,
+        "height": 156,
         "label": "voice",
         "resizable": false,
         "shadow": false,
@@ -48,7 +48,7 @@
         "transparent": true,
         "url": "index.html#/voice",
         "visible": false,
-        "width": 234
+        "width": 156
       },
       {
         "alwaysOnTop": true,
