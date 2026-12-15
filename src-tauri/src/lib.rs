@@ -401,6 +401,20 @@ fn spawn_watchdog(app: AppHandle, gate_info: Option<ServiceInfo>) {
 }
 
 pub fn run() {
+    // 开机自启命令行入口（安装脚本/真机核验用，不起窗口）
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--autostart-status") {
+        println!("autostart={}", core::autostart::autostart_enabled());
+        return;
+    }
+    if args.iter().any(|a| a == "--autostart-on" || a == "--autostart-off") {
+        let on = args.iter().any(|a| a == "--autostart-on");
+        match core::autostart::set_autostart(on) {
+            Ok(state) => println!("autostart={state}"),
+            Err(e) => eprintln!("autostart error: {e}"),
+        }
+        return;
+    }
     let summon = Shortcut::new(
         Some(Modifiers::CONTROL | Modifiers::ALT),
         Code::Space,
