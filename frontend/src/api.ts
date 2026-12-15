@@ -45,9 +45,22 @@ export async function initApi(): Promise<void> {
     token = params.get("token") ?? "";
     return;
   }
-  const info = await invoke<{ port: number; token: string }>("service_info");
-  base = `http://127.0.0.1:${info.port}`;
-  token = info.token;
+  // 壳 setup 拉起 Python 服务需要时间，界面可能先加载：重试等就绪
+  let lastErr: unknown = null;
+  for (let i = 0; i < 60; i++) {
+    try {
+      const info = await invoke<{ port: number; token: string }>(
+        "service_info",
+      );
+      base = `http://127.0.0.1:${info.port}`;
+      token = info.token;
+      return;
+    } catch (e) {
+      lastErr = e;
+      await new Promise((r) => setTimeout(r, 500));
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
 }
 
 async function call<T>(method: string, path: string, body?: unknown): Promise<T> {
