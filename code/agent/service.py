@@ -1,7 +1,11 @@
 # -*- coding: utf-8 -*-
-"""Core v2 本地服务桥（第一阶段）。
+"""Core v2 本地服务桥（换脑子第一阶段后：语音/接管桥 + 旧脑子回滚）。
 
-Tauri/React 界面与现有 Python 逻辑之间的唯一通道：
+Rust 脑子接管面板接口后，本服务由 Tauri 壳拉起作语音/接管桥：
+语音转写经 CORE_BRAIN_URL 委托 Rust 脑子问答（voice_mode），
+语音状态/错误/转写事件回推脑子；看屏幕/接管经内部端点桥回本服务。
+未设 CORE_BRAIN_URL 时保持旧行为（Python 脑子全功能），可回滚。
+原接口面保留：
 - 只绑定 127.0.0.1、随机端口；每次启动生成令牌，请求必须带
   X-Core-Token 头（Tauri 壳经环境变量注入并转交前端）。
 - 只用标准库 http.server，不新增依赖；模型/MCP/记忆/语音/权限
@@ -23,6 +27,8 @@ import secrets
 import sys
 import threading
 import time
+import urllib.error
+import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
@@ -61,7 +67,7 @@ class CoreService:
     """
 
     def __init__(self, cfg=None, brain_factory=None, voice_factory=None,
-                 save_cfg=None):
+                 save_cfg=None, brain_url=None, brain_token=None):
         self._lock = threading.Lock()
         self.cfg = cfg if cfg is not None else config.load()
         self._save_cfg = save_cfg or config.save
@@ -74,6 +80,12 @@ class CoreService:
         self._events = []               # [{seq, type, ...}]
         self._event_seq = 0
         self._approvals = {}            # id -> {title, detail, event, ok}
+        # 换脑子第一阶段：设了 CORE_BRAIN_URL 即语音委托 Rust 脑子，
+        # 本服务只做语音/接管桥；未设则旧 Python 脑子全功能（回滚）。
+        self._brain_url = (brain_url if brain_url is not None
+                           else os.environ.get("CORE_BRAIN_URL", "")).rstrip("/")
+        self._brain_token = (brain_token if brain_token is not None
+                             else os.environ.get("CORE_BRAIN_TOKEN", ""))
 
     # ------------------------------------------------------------ 基础
     def _default_brain(self, cfg, approve_fn):
@@ -277,6 +289,12 @@ class CoreService:
     def voice_start(self):
         if self._voice is not None and self.voice_state != "off":
             return self.public_state()
+        # 设置/换 key 已迁 Rust 写配置：语音启动前重读，避免旧配置
+        try:
+            self.cfg = config.load()
+            self._reload_cfg()
+        except Exception:
+            pass
         engine = self._voice_factory(self._on_utterance,
                                      self._on_voice_state,
                                      self._on_voice_error)
@@ -294,26 +312,98 @@ class CoreService:
         self._on_voice_state("off")
         return self.public_state()
 
+    # ------------------------------------------------------------ Rust 脑子桥
+    def _brain_request(self, method, path, body=None, timeout=30):
+        req = urllib.request.Request(
+            self._brain_url + path, method=method,
+            data=(json.dumps(body, ensure_ascii=False).encode("utf-8")
+                  if body is not None else None),
+            headers={"Content-Type": "application/json",
+                     "X-Core-Token": self._brain_token})
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8") or "{}")
+
+    def _forward_voice_event(self, type_, **fields):
+        if not self._brain_url:
+            return
+        def send():
+            try:
+                self._brain_request(
+                    "POST", "/internal/voice/event",
+                    dict({"type": type_}, **fields), timeout=5)
+            except Exception:
+                pass
+        threading.Thread(target=send, daemon=True).start()
+
+    def _ask_rust_brain(self, text):
+        """语音问答委托 Rust 脑子：建 job 后轮询到完成。"""
+        created = self._brain_request(
+            "POST", "/chat", {"text": text, "voice_mode": True}, timeout=15)
+        job_id = created.get("job")
+        deadline = time.time() + 1500
+        while time.time() < deadline:
+            rec = self._brain_request(
+                "GET", "/job?id=" + str(job_id), timeout=15)
+            if rec.get("status") == "done":
+                return rec.get("answer") or ""
+            if rec.get("status") == "error":
+                raise RuntimeError(rec.get("error") or "模型调用失败")
+            time.sleep(0.2)
+        raise RuntimeError("语音问答超时")
+
+    def computer_look(self, question):
+        """看屏幕桥（接管阶段前保留 Python 实现）：重读配置后执行。"""
+        try:
+            self.cfg = config.load()
+        except Exception:
+            pass
+        import computer
+        return computer.look_at_screen(question, self.cfg, self._approve)
+
+    def computer_takeover(self, task):
+        try:
+            self.cfg = config.load()
+        except Exception:
+            pass
+        import computer
+        return computer.take_over(task, self.cfg, self._approve)
+
     def _on_voice_state(self, state):
         self.voice_state = state
         self.emit("voice_state", state=state)
+        self._forward_voice_event("voice_state", state=state)
 
     def _on_voice_error(self, msg):
         self.emit("voice_error", error=str(msg)[:300])
+        self._forward_voice_event("voice_error", error=str(msg)[:300])
 
     def _on_utterance(self, text):
-        """一句话转写完成：走语音模式问答，答案回读。"""
+        """一句话转写完成：走语音模式问答，答案回读。
+
+        设了 CORE_BRAIN_URL 时委托 Rust 脑子（单一脑子，不双跑）；
+        未设时走旧 Python 脑子（回滚路径）。
+        """
         text = str(text or "").strip()
         if not text:
             return
         self.emit("voice_utterance", text=text[:500])
+        self._forward_voice_event("voice_utterance", text=text[:500])
 
         def work():
-            job_id = uuid.uuid4().hex[:12]
-            with self._lock:
-                self._jobs[job_id] = {"status": "running", "answer": "",
-                                      "error": ""}
-            answer = self._run_chat(job_id, text, voice_mode=True)
+            try:
+                if self._brain_url:
+                    answer = self._ask_rust_brain(text)
+                else:
+                    job_id = uuid.uuid4().hex[:12]
+                    with self._lock:
+                        self._jobs[job_id] = {"status": "running",
+                                              "answer": "", "error": ""}
+                    answer = self._run_chat(job_id, text, voice_mode=True)
+            except Exception as e:
+                self._on_voice_error(str(e))
+                return
             if answer and self._voice is not None:
                 try:
                     self._voice.speak(answer)
@@ -434,6 +524,20 @@ def make_handler(service, token):
                         bool(body.get("confirm"))))
                 if path == "/activity/delete":
                     return self._send(200, service.delete_activity())
+                if path == "/internal/computer/look":
+                    try:
+                        result = service.computer_look(
+                            str(body.get("question") or ""))
+                    except Exception as e:
+                        result = "看屏幕失败: %s: %s" % (type(e).__name__, e)
+                    return self._send(200, {"result": str(result)})
+                if path == "/internal/computer/takeover":
+                    try:
+                        result = service.computer_takeover(
+                            str(body.get("task") or ""))
+                    except Exception as e:
+                        result = "接管失败: %s: %s" % (type(e).__name__, e)
+                    return self._send(200, {"result": str(result)})
                 if path == "/voice/start":
                     return self._send(200, service.voice_start())
                 if path == "/voice/stop":

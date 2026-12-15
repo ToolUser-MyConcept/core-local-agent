@@ -11,6 +11,7 @@ import urllib.request
 
 import _bootstrap  # noqa: F401
 import service as svc
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
 class FakeBrain:
@@ -160,6 +161,98 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(self.voice.spoken, ["echo:你好"])
         _, state = self.call("POST", "/voice/stop", {})
         self.assertEqual(state["voice_state"], "off")
+
+
+class BrainBridgeTest(unittest.TestCase):
+    """换脑子第一阶段：语音委托 Rust 脑子、接管桥内部端点。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        _bootstrap.isolate(self.tmp.name)
+        self.brain_calls = []
+        outer = self
+
+        class BrainHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def _reply(self, obj):
+                body = json.dumps(obj).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(length) or b"{}")
+                outer.brain_calls.append((self.path, body))
+                if self.path == "/chat":
+                    self._reply({"job": "job1"})
+                else:
+                    self._reply({"ok": True})
+
+            def do_GET(self):
+                outer.brain_calls.append((self.path, None))
+                self._reply({"status": "done", "answer": "脑子答复",
+                             "error": ""})
+
+        self.brain_httpd = ThreadingHTTPServer(("127.0.0.1", 0),
+                                               BrainHandler)
+        threading.Thread(target=self.brain_httpd.serve_forever,
+                         daemon=True).start()
+        self.voice = None
+
+        def voice_factory(on_utt, on_state, on_err):
+            self.voice = FakeVoice(on_utt, on_state, on_err)
+            return self.voice
+
+        cfg = dict(_bootstrap.CFG, language="zh", think_level="off",
+                   activity_collection_enabled=True)
+        self.service = svc.CoreService(
+            cfg=cfg,
+            brain_factory=lambda c, a: FakeBrain(c, a),
+            voice_factory=voice_factory,
+            save_cfg=lambda c: None,
+            brain_url="http://127.0.0.1:%d"
+                      % self.brain_httpd.server_address[1],
+            brain_token="brain-token")
+        self.httpd, self.token = svc.serve(port=0, token="test-token",
+                                           service=self.service)
+        self.port = self.httpd.server_address[1]
+        threading.Thread(target=self.httpd.serve_forever,
+                         daemon=True).start()
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.brain_httpd.shutdown()
+        self.brain_httpd.server_close()
+        self.tmp.cleanup()
+
+    def test_utterance_delegates_to_rust_brain(self):
+        self.service.voice_start()
+        self.voice.on_utterance("你好")
+        for _ in range(100):
+            if self.voice.spoken:
+                break
+            time.sleep(0.05)
+        self.assertEqual(self.voice.spoken, ["脑子答复"])
+        chat = [c for c in self.brain_calls if c[0] == "/chat"]
+        self.assertEqual(chat[0][1], {"text": "你好", "voice_mode": True})
+
+    def test_internal_computer_endpoint(self):
+        self.service.computer_look = lambda q: "看到:" + q
+        req = urllib.request.Request(
+            "http://127.0.0.1:%d/internal/computer/look" % self.port,
+            method="POST",
+            data=json.dumps({"question": "屏幕上有什么"}).encode(),
+            headers={"Content-Type": "application/json",
+                     "X-Core-Token": "test-token"})
+        with urllib.request.urlopen(req, timeout=5) as r:
+            data = json.loads(r.read().decode())
+        self.assertEqual(data["result"], "看到:屏幕上有什么")
 
 
 if __name__ == "__main__":

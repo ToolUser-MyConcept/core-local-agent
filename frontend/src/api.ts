@@ -1,4 +1,4 @@
-// 本地服务桥客户端：Tauri 壳拉起 Python 服务并经 service_info
+// 本地服务桥客户端：Tauri 壳拉起 Rust 脑子服务并经 service_info
 // 命令转交 {port, token}；浏览器单独调试时用 ?port=&token= 参数。
 import { invoke } from "@tauri-apps/api/core";
 
@@ -48,7 +48,7 @@ export async function initApi(): Promise<void> {
     token = params.get("token") ?? "";
     return;
   }
-  // 壳 setup 拉起 Python 服务需要时间，界面可能先加载：重试等就绪
+  // 壳 setup 拉起 Rust 服务需要时间，界面可能先加载：重试等就绪
   let lastErr: unknown = null;
   for (let i = 0; i < 60; i++) {
     try {
@@ -98,7 +98,7 @@ export const api = {
       `/job?id=${encodeURIComponent(id)}`,
     ),
   approve: async (id: string, approved: boolean) => {
-    // Rust 审批注册表优先（Tauri command 直连）；旧 Python 事件审批兜底
+    // Rust 审批注册表优先（Tauri command 直连）；HTTP 审批兜底
     try {
       const ok = await invoke<boolean>("approval_decide", { id, approved });
       if (ok) return { ok: true };

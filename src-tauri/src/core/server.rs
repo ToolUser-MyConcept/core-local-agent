@@ -1,15 +1,20 @@
-//! Rust 核心门控服务：127.0.0.1 随机端口 + 令牌，标准库 TcpListener。
-//! 端点：POST /decide、GET /approval/pending、POST /approval/decide、
+//! Rust 核心服务：127.0.0.1 随机端口 + 令牌，标准库 TcpListener。
+//! 门控端点：POST /decide、GET /approval/pending、POST /approval/decide、
 //! POST /audit、POST /scheduler/acquire、POST /scheduler/release、
 //! GET /scheduler/stats、GET /health，及第三阶段执行层
 //! POST /exec/command、/exec/file/write|read|list|search、
 //! /exec/screenshot、/exec/input（门控在执行引擎内先行）。
+//! 换脑子第一阶段起同端口还承载脑子接口（/state /chat /events /job
+//! /settings /api-key /candidates /voice/* 等，与旧 Python 服务同面），
+//! 前端 service_info 与 gate_info 指向同一服务。
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 use std::time::Duration;
 
+use super::brain::store::Paths;
+use super::brain::BrainService;
 use super::exec::ExecEngine;
 use super::gate::{DecideRequest, Gate};
 use super::scheduler::Scheduler;
@@ -17,15 +22,33 @@ use super::scheduler::Scheduler;
 pub struct CoreServer {
     pub port: u16,
     pub token: String,
+    pub brain: Arc<BrainService>,
+}
+
+/// 脑子接口（请求体上限与旧 Python 服务一致 64KB）。
+fn is_brain_route(route: &str) -> bool {
+    matches!(
+        route,
+        "/state"
+            | "/history"
+            | "/events"
+            | "/job"
+            | "/candidates"
+            | "/chat"
+            | "/approve"
+            | "/settings"
+            | "/api-key"
+            | "/candidates/decide"
+            | "/activity/delete"
+            | "/voice/start"
+            | "/voice/stop"
+            | "/internal/voice/event"
+    )
 }
 
 const MAX_BODY: usize = 256 * 1024;
 /// 执行层写文件 content 上限 200000 字符，JSON 转义后可达数 MB。
 const MAX_EXEC_BODY: usize = 4 * 1024 * 1024;
-
-fn respond(stream: &mut TcpStream, code: u16, body: &serde_json::Value) {
-    respond_origin(stream, code, body, "http://tauri.localhost")
-}
 
 fn respond_origin(
     stream: &mut TcpStream,
@@ -50,6 +73,7 @@ fn handle(
     gate: Arc<Gate>,
     scheduler: Arc<Scheduler>,
     exec: Arc<ExecEngine>,
+    brain: Arc<BrainService>,
     token: String,
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(320)));
@@ -108,19 +132,46 @@ fn handle(
     let route_peek = path.split('?').next().unwrap_or("");
     let body_cap = if route_peek.starts_with("/exec/") {
         MAX_EXEC_BODY
+    } else if is_brain_route(route_peek) {
+        64 * 1024
     } else {
         MAX_BODY
     };
     if content_length > body_cap {
-        return respond_origin(&mut stream, 413, &serde_json::json!({"error": "body too large"}), &origin);
+        let code = if is_brain_route(route_peek) { 400 } else { 413 };
+        return respond_origin(&mut stream, code, &serde_json::json!({"error": "body too large"}), &origin);
     }
     let mut buf = vec![0u8; content_length];
     if content_length > 0 && reader.read_exact(&mut buf).is_err() {
         return;
     }
-    let body: serde_json::Value =
-        serde_json::from_slice(&buf).unwrap_or(serde_json::json!({}));
-    let route = path.split('?').next().unwrap_or("");
+    let body: serde_json::Value = if buf.is_empty() {
+        serde_json::json!({})
+    } else {
+        match serde_json::from_slice(&buf) {
+            Ok(v) => v,
+            Err(e) => {
+                if is_brain_route(route_peek) {
+                    return respond_origin(
+                        &mut stream,
+                        400,
+                        &serde_json::json!({"error": e.to_string()}),
+                        &origin,
+                    );
+                }
+                serde_json::json!({})
+            }
+        }
+    };
+    let (route, query) = match path.split_once('?') {
+        Some((r, q)) => (r, q),
+        None => (path.as_str(), ""),
+    };
+    if is_brain_route(route) {
+        if let Some((code, out)) = brain.handle(&method, route, query, &body) {
+            return respond_origin(&mut stream, code, &out, &origin);
+        }
+    }
     if method == "POST" && route.starts_with("/exec/") {
         let (code, out) = exec.handle(route, &body);
         return respond_origin(&mut stream, code, &out, &origin);
@@ -171,21 +222,26 @@ fn handle(
 /// 启动门控服务（后台线程），返回端口与令牌。
 pub fn start(gate: Arc<Gate>, scheduler: Arc<Scheduler>, token: String) -> std::io::Result<CoreServer> {
     let exec = Arc::new(ExecEngine::new(gate.clone()));
+    let paths = Paths::new(gate.roots.home.clone(), gate.roots.repo_root.clone());
+    let brain = BrainService::new(paths, gate.clone(), exec.clone(), scheduler.clone());
+    brain.schedule_distill(60);
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
     let port = listener.local_addr()?.port();
     let token_clone = token.clone();
+    let brain_clone = brain.clone();
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             if let Ok(stream) = stream {
-                let (g, s, e, t) = (
+                let (g, s, e, b, t) = (
                     gate.clone(),
                     scheduler.clone(),
                     exec.clone(),
+                    brain_clone.clone(),
                     token_clone.clone(),
                 );
-                std::thread::spawn(move || handle(stream, g, s, e, t));
+                std::thread::spawn(move || handle(stream, g, s, e, b, t));
             }
         }
     });
-    Ok(CoreServer { port, token })
+    Ok(CoreServer { port, token, brain })
 }

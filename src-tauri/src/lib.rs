@@ -1,10 +1,9 @@
-//! Core v2 壳（第一阶段）：Tauri 窗口 + 全局快捷键 + Python 服务生命周期。
+//! Core v2 壳：Tauri 窗口 + 全局快捷键 + Rust 核心/脑子 + Python 语音桥。
 //!
-//! 架构：React 界面 ──localhost HTTP(随机端口+令牌)──> Python 服务
-//! (code/agent/service.py) ──> 现有模型/MCP/记忆/语音/权限逻辑。
-//! 选 HTTP 而非 Tauri command 逐个转发：Python 服务可独立启动与测试，
-//! 审批阻塞/事件轮询语义天然契合，Rust 层不复制业务接口。
-//! 第二阶段权限与调度迁入 Rust 时，接口面不变、只换实现。
+//! 架构（换脑子第一阶段后）：React 界面 ──localhost HTTP(随机端口+令牌)──>
+//! Rust 核心服务（门控/执行/脑子同端口）：模型/对话/工具/记忆/MCP/
+//! 搜索/换 key 全在 Rust；Python 服务只留语音与接管桥，语音转写
+//! 委托回 Rust 脑子问答。接口面与旧 Python 服务一致，前端零改动。
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
@@ -17,6 +16,7 @@ use std::time::{Duration, Instant};
 
 mod core;
 use core::audit::AuditLog;
+use core::brain::{BrainService, VoiceBridge};
 use core::gate::{ApprovalRegistry, Gate, PendingApproval};
 use core::policy::Roots;
 use core::scheduler::Scheduler;
@@ -38,7 +38,11 @@ struct ServiceInfo {
 
 #[derive(Default)]
 struct ShellState {
+    /// 前端 service_info：Rust 脑子/门控服务（同端口）
     info: Mutex<Option<ServiceInfo>>,
+    /// Python 语音/接管桥服务
+    voice: Mutex<Option<ServiceInfo>>,
+    brain: Mutex<Option<Arc<BrainService>>>,
     child: Mutex<Option<Child>>,
     gate: Mutex<Option<ServiceInfo>>,
     approvals: Mutex<Option<Arc<ApprovalRegistry>>>,
@@ -84,7 +88,8 @@ fn python_exe() -> String {
     }
 }
 
-/// 拉起 Python 服务，读其就绪行拿到随机端口；令牌由本壳生成注入。
+/// 拉起 Python 语音/接管桥服务，读其就绪行拿到随机端口；令牌由本壳生成注入。
+/// CORE_BRAIN_URL/TOKEN 指向 Rust 脑子：语音转写委托脑子问答、状态回推。
 fn spawn_service(gate: Option<&ServiceInfo>) -> Result<(ServiceInfo, Child), String> {
     let root = repo_root().ok_or("找不到 code/agent/service.py（设 CORE_HOME）")?;
     let token: String = rand::thread_rng()
@@ -107,6 +112,15 @@ fn spawn_service(gate: Option<&ServiceInfo>) -> Result<(ServiceInfo, Child), Str
             "CORE_GATE_TOKEN",
             gate.map(|g| g.token.clone()).unwrap_or_default(),
         )
+        .env(
+            "CORE_BRAIN_URL",
+            gate.map(|g| format!("http://127.0.0.1:{}", g.port))
+                .unwrap_or_default(),
+        )
+        .env(
+            "CORE_BRAIN_TOKEN",
+            gate.map(|g| g.token.clone()).unwrap_or_default(),
+        )
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
     #[cfg(windows)]
@@ -115,7 +129,7 @@ fn spawn_service(gate: Option<&ServiceInfo>) -> Result<(ServiceInfo, Child), Str
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    let mut child = cmd.spawn().map_err(|e| format!("启动 Python 服务失败: {e}"))?;
+    let mut child = cmd.spawn().map_err(|e| format!("启动 Python 语音桥失败: {e}"))?;
     let stdout = child.stdout.take().ok_or("服务无 stdout")?;
     let (tx, rx) = mpsc::channel::<String>();
     std::thread::spawn(move || {
@@ -128,7 +142,7 @@ fn spawn_service(gate: Option<&ServiceInfo>) -> Result<(ServiceInfo, Child), Str
     });
     let line = rx
         .recv_timeout(Duration::from_secs(20))
-        .map_err(|_| "Python 服务 20 秒未就绪".to_string())?;
+        .map_err(|_| "Python 语音桥 20 秒未就绪".to_string())?;
     let json = line
         .strip_prefix("CORE_SERVICE_READY ")
         .ok_or_else(|| format!("服务就绪行异常: {line}"))?;
@@ -140,7 +154,7 @@ fn spawn_service(gate: Option<&ServiceInfo>) -> Result<(ServiceInfo, Child), Str
     Ok((ServiceInfo { port, token }, child))
 }
 
-/// 给 Python 服务发一个简单 POST（语音开关等壳侧动作）。
+/// 给 Rust 脑子服务发一个简单 POST（语音开关经脑子代理到 Python 桥）。
 fn service_post(info: &ServiceInfo, path: &str) {
     if let Ok(mut stream) =
         TcpStream::connect(("127.0.0.1", info.port))
@@ -295,7 +309,7 @@ fn service_info(state: State<ShellState>) -> Result<ServiceInfo, String> {
         .lock()
         .unwrap()
         .clone()
-        .ok_or_else(|| "Python 服务未就绪".to_string())
+        .ok_or_else(|| "Rust 脑子服务未就绪".to_string())
 }
 
 #[tauri::command]
@@ -390,7 +404,7 @@ fn home_dir() -> PathBuf {
 }
 
 /// 启动 Rust 核心门控服务：权限/硬拦截/审批/调度/审计。
-fn start_core_gate() -> Option<(ServiceInfo, Arc<ApprovalRegistry>)> {
+fn start_core_gate() -> Option<(ServiceInfo, Arc<ApprovalRegistry>, Arc<BrainService>)> {
     let root = repo_root()?;
     let home = home_dir();
     let roots = Roots::new(home.clone(), root);
@@ -422,6 +436,7 @@ fn start_core_gate() -> Option<(ServiceInfo, Arc<ApprovalRegistry>)> {
             Some((
                 ServiceInfo { port: server.port, token: server.token },
                 approvals,
+                server.brain,
             ))
         }
         Err(e) => {
@@ -431,7 +446,7 @@ fn start_core_gate() -> Option<(ServiceInfo, Arc<ApprovalRegistry>)> {
     }
 }
 
-/// 看门狗线程：盯 Python 服务子进程与心跳文件，崩溃/假死自动拉起，
+/// 看门狗线程：盯 Python 语音桥子进程与心跳文件，崩溃/假死自动拉起，
 /// 用户主动退出（exiting 标记或 user_exit.flag）不拉起。
 fn spawn_watchdog(app: AppHandle, gate_info: Option<ServiceInfo>) {
     std::thread::spawn(move || {
@@ -473,10 +488,18 @@ fn spawn_watchdog(app: AppHandle, gate_info: Option<ServiceInfo>) {
                             let _ = child.wait();
                         }
                     }
-                    eprintln!("[core] 看门狗拉起 Python 服务: {action:?}");
+                    eprintln!("[core] 看门狗拉起 Python 语音桥: {action:?}");
                     match spawn_service(gate_info.as_ref()) {
                         Ok((info, child)) => {
-                            *state.info.lock().unwrap() = Some(info);
+                            if let Some(brain) =
+                                state.brain.lock().unwrap().as_ref()
+                            {
+                                brain.set_voice_bridge(Some(VoiceBridge {
+                                    port: info.port,
+                                    token: info.token.clone(),
+                                }));
+                            }
+                            *state.voice.lock().unwrap() = Some(info);
                             *state.child.lock().unwrap() = Some(child);
                             wd.note_launched(Instant::now());
                         }
@@ -548,20 +571,30 @@ pub fn run() {
         })
         .setup(move |app| {
             let handle = app.handle().clone();
-            // 第二阶段：Rust 核心门控先行，Python 服务经环境变量接入
-            let (gate_info, approvals) = match start_core_gate() {
-                Some((gi, ap)) => (Some(gi), Some(ap)),
-                None => (None, None),
+            // Rust 核心（门控+执行+脑子）先行；前端 service_info 指向它。
+            // Python 只作语音/接管桥，经环境变量接入脑子与门控。
+            let (gate_info, approvals, brain) = match start_core_gate() {
+                Some((gi, ap, br)) => (Some(gi), Some(ap), Some(br)),
+                None => (None, None, None),
             };
             if let Some(gi) = &gate_info {
                 *handle.state::<ShellState>().gate.lock().unwrap() =
                     Some(gi.clone());
+                *handle.state::<ShellState>().info.lock().unwrap() =
+                    Some(gi.clone());
             }
             *handle.state::<ShellState>().approvals.lock().unwrap() = approvals;
+            *handle.state::<ShellState>().brain.lock().unwrap() = brain;
             match spawn_service(gate_info.as_ref()) {
                 Ok((info, child)) => {
                     let state = handle.state::<ShellState>();
-                    *state.info.lock().unwrap() = Some(info);
+                    if let Some(brain) = state.brain.lock().unwrap().as_ref() {
+                        brain.set_voice_bridge(Some(VoiceBridge {
+                            port: info.port,
+                            token: info.token.clone(),
+                        }));
+                    }
+                    *state.voice.lock().unwrap() = Some(info);
                     *state.child.lock().unwrap() = Some(child);
                 }
                 Err(e) => eprintln!("[core] {e}"),

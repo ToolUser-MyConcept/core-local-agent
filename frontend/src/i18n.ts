@@ -1,5 +1,5 @@
 // 界面文案中英文资源，与 code/agent/i18n.py 同源语义；
-// 语言存 Python 服务的 config.language，切换即时生效并持久化。
+// 语言存 config.language，切换即时生效并持久化。
 export type Lang = "zh" | "en";
 
 const STRINGS: Record<string, Record<Lang, string>> = {
@@ -76,8 +76,8 @@ const STRINGS: Record<string, Record<Lang, string>> = {
   voice: { zh: "语音通话", en: "Voice call" },
   history: { zh: "历史", en: "History" },
   service_down: {
-    zh: "本地服务未连接：请确认 Python 服务已启动（Tauri 壳会自动拉起）",
-    en: "Local service unreachable: make sure the Python service is running (the Tauri shell starts it)",
+    zh: "本地服务未连接：请确认 Core 本地服务已启动（Tauri 壳会自动拉起）",
+    en: "Local service unreachable: make sure the Core local service is running (the Tauri shell starts it)",
   },
   no_key_note: {
     zh: "还没配置 API key，去设置里粘贴一个即可开始",
