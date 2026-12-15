@@ -19,3 +19,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rand = "0.8"
 regex = "1"
+
+# 默认启用 custom-protocol：cargo 直编也是生产模式（内嵌 frontendDist），
+# 不再误连 devUrl 的 localhost:5173。tauri dev 会自动关掉默认特性走开发服务器。
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
