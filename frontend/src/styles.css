@@ -44,7 +44,7 @@ input:focus, textarea:focus { border-color: #7fc4ff; }
 .orb-wrap { flex: none; height: 180px; }
 .orb { width: 100%; height: 100%; border: 0; display: block; }
 .messages {
-  flex: 1; overflow-y: auto; padding: 10px 14px;
+  flex: 1; min-height: 0; overflow-y: auto; padding: 10px 14px;
   display: flex; flex-direction: column; gap: 8px;
   user-select: text;
 }
