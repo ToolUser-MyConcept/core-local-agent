@@ -46,7 +46,10 @@ fn norm_with_home(path: &str, roots: &Roots) -> String {
     let home = norm(&roots.home.to_string_lossy());
     let mut p = path.trim().to_string();
     for prefix in ["%USERPROFILE%", "%userprofile%", "$HOME", "$home"] {
-        if p.len() >= prefix.len() && p[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        if p.get(..prefix.len())
+            .map(|h| h.eq_ignore_ascii_case(prefix))
+            .unwrap_or(false)
+        {
             p = format!("{}{}", home, &p[prefix.len()..]);
             break;
         }
@@ -281,6 +284,7 @@ pub fn redact(text: &str) -> String {
 fn ip_block_reason(ip: IpAddr) -> Option<String> {
     let blocked = match ip {
         IpAddr::V4(v4) => {
+            let o = v4.octets();
             v4.is_loopback()
                 || v4.is_private()
                 || v4.is_link_local()
@@ -288,6 +292,11 @@ fn ip_block_reason(ip: IpAddr) -> Option<String> {
                 || v4.is_broadcast()
                 || v4.is_unspecified()
                 || v4.is_documentation()
+                || o[0] == 0 // 0.0.0.0/8
+                || o[0] >= 240 // 240/4 保留（含广播）
+                || (o[0] == 100 && (64..128).contains(&o[1])) // CGNAT
+                || (o[0] == 198 && (o[1] == 18 || o[1] == 19)) // 基准测试
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0) // IETF 协议分配
         }
         IpAddr::V6(v6) => {
             v6.is_loopback()
