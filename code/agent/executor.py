@@ -21,6 +21,7 @@ import threading
 
 import config
 import policy
+import proxyutil
 import rust_gate
 
 AUDIT_PATH = os.path.join(config.AGENT_DIR, "audit.log")
@@ -48,9 +49,7 @@ _HARD_DENY_CMD = [
     (r"\bnet\s+user\b|\bnet\s+localgroup\b", "改账户"),
     (r"Disable-(WindowsOptionalFeature|NetAdapter|Service)\b", "禁用系统组件"),
     (r"\bsc\s+(delete|config)\b", "改系统服务"),
-    (r"Remove-Item\s+.*(-Recurse).*(C:\\Windows|C:\\Program Files)", "删系统目录"),
-    (r"\brmdir\s+/s.*(C:\\Windows|C:\\Program Files)", "删系统目录"),
-    (r"\bdel\s+/[sq].*(C:\\Windows|C:\\Program Files)", "删系统目录"),
+    # 删系统目录/程序根：组合逻辑在 policy.delete_system_reason
 ]
 _HARD_DENY_RE = [(re.compile(p, re.I), why) for p, why in _HARD_DENY_CMD]
 
@@ -62,6 +61,9 @@ _PROTECTED_WRITE = [
 
 def hard_deny_command(cmd):
     """返回拦截原因，None 表示放行。"""
+    why = policy.delete_system_reason(cmd)
+    if why:
+        return why
     for rx, why in _HARD_DENY_RE:
         if rx.search(cmd or ""):
             return why
@@ -372,7 +374,14 @@ class MCPServer:
         args = [str(a) for a in (self.spec.get("args") or [])]
         env = dict(os.environ)
         for k, v in (self.spec.get("env") or {}).items():
+            if str(k).upper() in ("HTTP_PROXY", "HTTPS_PROXY",
+                                  "NO_PROXY", "ALL_PROXY"):
+                continue  # 代理统一走 proxyutil，不听 spec 旧值
             env[str(k)] = str(v)
+        for k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy",
+                  "https_proxy", "ALL_PROXY", "all_proxy"):
+            env.pop(k, None)
+        env.update(proxyutil.proxy_env())
         detail = "%s %s@%s command=%s args=%s" % (
             self.name, self.entry.get("package", ""),
             self.entry.get("version", ""), cmd, " ".join(args))

@@ -16,6 +16,8 @@ import time
 import urllib.error
 import urllib.request
 
+import proxyutil
+
 import budget
 import config
 import executor
@@ -505,7 +507,7 @@ def _post_interactions(cfg, payload):
         headers={"x-goog-api-key": cfg.get("api_key", ""),
                  "Content-Type": "application/json"}, method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=180) as r:
+        with proxyutil.opener().open(req, timeout=180) as r:
             return json.loads(r.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
         _raise_http_error(e, cfg, "Computer Use")
@@ -750,7 +752,7 @@ def look_at_screen(question, cfg, approve=None):
         headers={"Authorization": "Bearer " + cfg.get("api_key", ""),
                  "Content-Type": "application/json"}, method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=120) as r:
+        with proxyutil.opener().open(req, timeout=120) as r:
             data = json.loads(r.read().decode("utf-8"))
         return (data["choices"][0]["message"].get("content") or "").strip()
     except urllib.error.HTTPError as e:

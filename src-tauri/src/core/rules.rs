@@ -20,9 +20,8 @@ pub const HARD_DENY_CMD: &[Rule] = &[
     Rule { pattern: r"\bnet\s+user\b|\bnet\s+localgroup\b", reason: "改账户" },
     Rule { pattern: r"Disable-(WindowsOptionalFeature|NetAdapter|Service)\b", reason: "禁用系统组件" },
     Rule { pattern: r"\bsc\s+(delete|config)\b", reason: "改系统服务" },
-    Rule { pattern: r"Remove-Item\s+.*(-Recurse).*(C:\\Windows|C:\\Program Files)", reason: "删系统目录" },
-    Rule { pattern: r"\brmdir\s+/s.*(C:\\Windows|C:\\Program Files)", reason: "删系统目录" },
-    Rule { pattern: r"\bdel\s+/[sq].*(C:\\Windows|C:\\Program Files)", reason: "删系统目录" },
+    // 删系统目录/程序根：组合逻辑在 policy::delete_system_reason
+    // （旧正则要求 -Recurse 在路径前，Remove-Item C:\\Windows -Recurse 漏过）。
 ];
 
 pub const SENSITIVE_DIR_PARTS: &[&str] = &[

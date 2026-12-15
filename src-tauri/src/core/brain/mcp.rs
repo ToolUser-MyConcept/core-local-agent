@@ -300,6 +300,13 @@ impl McpServer {
             .stderr(Stdio::null());
         if let Some(env) = self.spec.get("env").and_then(|v| v.as_object()) {
             for (k, v) in env {
+                // 代理变量不听 spec 里的旧值，统一走 resolved_proxy（P0）
+                if matches!(
+                    k.to_uppercase().as_str(),
+                    "HTTP_PROXY" | "HTTPS_PROXY" | "NO_PROXY" | "ALL_PROXY"
+                ) {
+                    continue;
+                }
                 command.env(
                     k,
                     expand_core_home(
@@ -310,6 +317,13 @@ impl McpServer {
                     ),
                 );
             }
+        }
+        // MCP 与模型/搜索同一代理；无可用代理时显式清空残留环境变量
+        for k in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy"] {
+            command.env_remove(k);
+        }
+        for (k, v) in super::llm::proxy_env() {
+            command.env(k, v);
         }
         #[cfg(windows)]
         {

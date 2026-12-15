@@ -48,7 +48,7 @@ fn all_specs() -> &'static Vec<Value> {
     static SPECS: OnceLock<Vec<Value>> = OnceLock::new();
     SPECS.get_or_init(|| {
         let raw = r##"[
-{"name":"get_activity","description":"读取本机活动记录：窗口焦点流水（带停留时长）、今天打开的文件、今天的 Codex 会话、最近执行过的命令。问'我刚才在干什么'时先用它。","schema":{"type":"object","properties":{"minutes":{"type":"integer","minimum":1,"maximum":10080,"description":"回看多少分钟，默认 30，最大 10080"}}}},
+{"name":"get_activity","description":"读取本机活动记录：窗口焦点流水（带停留时长）、今天打开的文件、今天的 Codex 会话、最近执行过的命令。问本机活动（刚才/今天/过去几天/一周在干什么）必须先用它：过去几天或一周 minutes=10080，结果按天分段；禁止未调用就声称读不到历史。","schema":{"type":"object","properties":{"minutes":{"type":"integer","minimum":1,"maximum":10080,"description":"回看多少分钟，默认 30，最大 10080"}}}},
 {"name":"list_dir","description":"列出目录内容（含文件大小和修改时间）。只读。","schema":{"type":"object","properties":{"path":{"type":"string","description":"目录的完整路径"}},"required":["path"]}},
 {"name":"read_file","description":"读取一个文本文件的内容。只读，不读二进制文件。","schema":{"type":"object","properties":{"path":{"type":"string","description":"文件的完整路径"},"max_chars":{"type":"integer","minimum":1,"maximum":20000,"description":"最多读多少字符，默认 20000"}},"required":["path"]}},
 {"name":"search_files","description":"在指定目录下按文件名通配符递归搜索文件，例如 *.py、*.md。只读。","schema":{"type":"object","properties":{"root":{"type":"string","description":"搜索的起始目录"},"pattern":{"type":"string","description":"文件名通配符，如 *.py"},"limit":{"type":"integer","minimum":1,"maximum":500,"description":"最多返回多少个，默认 100"}},"required":["root","pattern"]}},

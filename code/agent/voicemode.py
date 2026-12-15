@@ -32,25 +32,9 @@ EDGE_RATE = "+6%"                # 语速略快于默认，接近正常说话
 
 
 def _proxy():
-    """edge-tts 用的代理：环境变量优先，其次 Windows 系统代理设置。"""
-    for k in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy",
-              "ALL_PROXY", "all_proxy"):
-        v = os.environ.get(k)
-        if v:
-            return v
-    try:
-        import winreg
-        with winreg.OpenKey(
-                winreg.HKEY_CURRENT_USER,
-                r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
-        ) as key:
-            enable, _ = winreg.QueryValueEx(key, "ProxyEnable")
-            server, _ = winreg.QueryValueEx(key, "ProxyServer")
-            if enable and server:
-                return "http://" + server.split(";")[0].split("=")[-1]
-    except Exception:
-        pass
-    return None
+    """edge-tts 代理：统一解析（proxyutil），失效端口自动落注册表。"""
+    import proxyutil
+    return proxyutil.resolved_proxy()
 
 
 def _vlog(msg):

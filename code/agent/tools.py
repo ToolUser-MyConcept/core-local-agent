@@ -16,6 +16,7 @@ import candidates  # noqa: E402
 import computer  # noqa: E402
 import config  # noqa: E402
 import policy  # noqa: E402
+import proxyutil  # noqa: E402
 import context as ctx  # noqa: E402
 import executor  # noqa: E402
 import rust_gate  # noqa: E402
@@ -310,7 +311,7 @@ def _http_get(url, timeout=15, use_proxy=False, max_bytes=MAX_FETCH_BYTES):
     import urllib.request
     max_bytes = max(1024, min(int(max_bytes), MAX_FETCH_BYTES))
     if use_proxy:
-        opener = urllib.request.build_opener(_GuardedRedirect())
+        opener = proxyutil.opener(_GuardedRedirect())
     else:
         opener = urllib.request.build_opener(
             urllib.request.ProxyHandler({}), _GuardedRedirect())
@@ -433,7 +434,9 @@ TOOLS = [
     {
         "name": "get_activity",
         "description": "读取本机活动记录：窗口焦点流水（带停留时长）、今天打开的文件、"
-                       "今天的 Codex 会话、最近执行过的命令。问'我刚才在干什么'时先用它。",
+                       "今天的 Codex 会话、最近执行过的命令。问本机活动（刚才/今天/过去几天/一周在干什么）"
+                       "必须先用它：过去几天或一周 minutes=10080，结果按天分段；"
+                       "禁止未调用就声称读不到历史。",
         "schema": {
             "type": "object",
             "properties": {"minutes": {"type": "integer", "minimum": 1, "maximum": 10080,

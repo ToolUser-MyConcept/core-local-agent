@@ -14,6 +14,7 @@ import urllib.error
 import urllib.request
 
 import config
+import proxyutil
 
 # 服务商表：label 显示名 / provider 写进配置的 provider 值 / base_url / 默认模型
 # 默认模型只是首选：验证时若 /models 列表里没有，会自动挑一个可用的聊天模型。
@@ -106,25 +107,8 @@ def current_label(cfg):
 
 
 def _opener():
-    """跟随系统代理（与语音/搜索一致），无代理则直连。"""
-    try:
-        import winreg
-        with winreg.OpenKey(
-                winreg.HKEY_CURRENT_USER,
-                r"Software\Microsoft\Windows\CurrentVersion\Internet Settings") as h:
-            enable, _ = winreg.QueryValueEx(h, "ProxyEnable")
-            server, _ = winreg.QueryValueEx(h, "ProxyServer")
-        if enable and server:
-            if "=" in server:  # 形如 http=127.0.0.1:7897;https=...
-                parts = dict(s.split("=", 1) for s in server.split(";") if "=" in s)
-                server = parts.get("https") or parts.get("http") or server
-            if "://" not in server:
-                server = "http://" + server
-            return urllib.request.build_opener(
-                urllib.request.ProxyHandler({"http": server, "https": server}))
-    except Exception:
-        pass
-    return urllib.request.build_opener()
+    """统一代理（proxyutil）：失效环境变量端口自动落注册表。"""
+    return proxyutil.opener()
 
 
 def _request(method, url, key, provider_id, payload=None, timeout=15):

@@ -18,6 +18,8 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+
+import proxyutil
 import uuid
 import wave
 
@@ -154,7 +156,7 @@ def _transcribe_gemini(path, cfg, timeout=60):
     req.add_header("Authorization", "Bearer " + key)
     req.add_header("Content-Type", "application/json")
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with proxyutil.opener().open(req, timeout=timeout) as r:
             obj = json.loads(r.read().decode("utf-8", "replace"))
     except urllib.error.HTTPError as e:
         detail = ""
@@ -204,7 +206,7 @@ def _transcribe_legacy(path, cfg, timeout=60):
     req.add_header("Authorization", "Bearer " + key)
     req.add_header("Content-Type", "multipart/form-data; boundary=%s" % boundary)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with proxyutil.opener().open(req, timeout=timeout) as r:
             raw = r.read().decode("utf-8", "replace")
     except urllib.error.HTTPError as e:
         detail = ""

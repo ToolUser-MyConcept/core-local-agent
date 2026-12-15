@@ -58,15 +58,28 @@ def _save_state(path, st):
         pass
 
 
-def _agg_focus(segs):
+def _agg_focus(segs, take=8):
     """把焦点片段按 进程|标题 聚合成累计时长，少量行概括整窗活动。"""
     tot = {}
     for s in segs:
         key = ((s["proc"] or "?")[:24],
                ((s["title"] or "").replace("\n", " "))[:40])
         tot[key] = tot.get(key, 0) + (s["dur"] or 0)
-    items = sorted(tot.items(), key=lambda kv: -kv[1])[:8]
+    items = sorted(tot.items(), key=lambda kv: -kv[1])[:take]
     return ["- %s | %s  累计 %s" % (k[0], k[1], _fmt_dur(v)) for k, v in items]
+
+
+def _agg_focus_by_day(segs):
+    """长周期按天分段聚合（P0 七天追踪）：每天 top5，日期升序。"""
+    days = {}
+    for s in segs:
+        day = datetime.datetime.fromtimestamp(s["t"] or 0).strftime("%Y-%m-%d")
+        days.setdefault(day, []).append(s)
+    out = []
+    for day in sorted(days):
+        out.append("#### %s" % day)
+        out.extend(_agg_focus(days[day], take=5) or ["- 无窗口切换记录"])
+    return out
 
 
 def build_context(minutes=30, now=None, state_path=None, commit=True,
@@ -97,6 +110,10 @@ def build_context(minutes=30, now=None, state_path=None, commit=True,
     out.append("\n### 最近 %d 分钟活动概览（聚合）" % minutes)
     out.extend(_agg_focus(segs) or ["- 没有窗口切换记录%s" % (
         ("（%s）" % err) if err else "")])
+    if minutes > 1440:
+        out.append("\n### 按天分段活动（最近 %d 天，每天 top5）"
+                   % ((minutes + 1439) // 1440))
+        out.extend(_agg_focus_by_day(segs) or ["- 无窗口切换记录"])
 
     new = [s for s in segs if (s["t"] or 0) > last_ep]
     out.append("\n### 自上次对话以来的新窗口活动")

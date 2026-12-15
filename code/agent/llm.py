@@ -15,6 +15,7 @@ import urllib.error
 import urllib.request
 
 import budget
+import proxyutil
 
 RETRYABLE = {408, 425, 500, 502, 503, 504}
 RETRY_DELAYS = (2, 5, 10)  # 非 429 临时错误退避重试 3 次
@@ -121,7 +122,7 @@ def _post(url, headers, payload, timeout=180):
     data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(url, data=data, headers=headers, method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with proxyutil.opener().open(req, timeout=timeout) as r:
             return json.loads(r.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
         body = ""

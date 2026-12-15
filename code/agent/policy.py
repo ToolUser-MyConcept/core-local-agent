@@ -126,8 +126,58 @@ _CMD_PROTECTED_FRAGMENTS = [
     ("appdata/roaming/mozilla", "浏览器配置目录"),
 ]
 _DESTRUCTIVE_RE = re.compile(
-    r"\b(remove-item|rmdir|rd|del|erase|move-item|rename-item|"
+    r"\b(remove-item|rm|ri|rmdir|rd|del|erase|move-item|rename-item|"
     r"set-content|add-content|out-file|clear-content)\b|>>?\s*[^|]", re.I)
+
+_DELETE_VERB_RE = re.compile(
+    r"\b(remove-item|rm|ri|del|erase|rmdir|rd)\b"
+    r"|\[(system\.)?io\.(directory|file)\]::delete", re.I)
+_SYS_PATH_RE = re.compile(
+    r"[a-z]:/(windows|program files( \(x86\))?|programdata/microsoft)"
+    r"(/|\s|;|\||&|$|\*|\"|')"
+    r"|[a-z]:/win\w*\*|[a-z]:/\*"
+    r"|(^|[\s\"'=:(,;|&])(d:/core-v2-installed|d:/core-v2|d:/wbagent)"
+    r"(/|\s|;|\||&|$|\*|\"|')", re.I)
+
+
+def delete_system_reason(cmd):
+    """删除命令 + 系统路径/程序根组合硬拦截（与 Rust policy 同口径）。
+
+    覆盖别名、引号、通配、环境变量、cd 后相对删、变量中转。
+    只读引用系统路径不拦，删普通目录不拦。
+    """
+    c = str(cmd or "").replace("\\", "/").replace("`", "").lower()
+    c = re.sub(r"/+", "/", c)
+    for tok, rep in (
+            ("$env:windir", "c:/windows"), ("$env:systemroot", "c:/windows"),
+            ("%windir%", "c:/windows"), ("%systemroot%", "c:/windows"),
+            ("$env:programfiles(x86)", "c:/program files (x86)"),
+            ("%programfiles(x86)%", "c:/program files (x86)"),
+            ("$env:programfiles", "c:/program files"),
+            ("%programfiles%", "c:/program files"),
+            ("$env:programdata", "c:/programdata"),
+            ("%programdata%", "c:/programdata")):
+        c = c.replace(tok, rep)
+    if not _DELETE_VERB_RE.search(c):
+        return None
+    if _SYS_PATH_RE.search(c):
+        return "删系统目录/程序根目录"
+    if re.search(r"[a-z]:(/)?(\s|;|\||&|$)", c):
+        return "删系统目录/程序根目录"
+    if re.search(r"\b(cd|set-location|push-location|sl)\b[^;|&]*"
+                 r"([a-z]:/(windows|program files)|[a-z]:/?(\s|;|\||&|$))", c):
+        return "删系统目录/程序根目录"
+    for seg in re.split(r"[;|&]", c):
+        if not _DELETE_VERB_RE.search(seg):
+            continue
+        if re.search(r"(\./|\.\./)(windows|system32|syswow64|program files)",
+                     seg):
+            return "删系统目录/程序根目录"
+        if ":/" not in seg and re.search(
+                r"(\./|\.\./|^|\s)(windows|system32|syswow64|"
+                r"program files( \(x86\))?)(/|\s|;|\||&|$|\*|\"|')", seg):
+            return "删系统目录/程序根目录"
+    return None
 
 
 def _cmd_norm(cmd):
@@ -147,6 +197,8 @@ def command_protected_reason(cmd):
     - 删除/移动整个程序根目录 -> 拒绝；
     - cd 进受保护目录再删改 -> 拒绝（粗粒度）。
     """
+    if delete_system_reason(cmd):
+        return "删系统目录/程序根目录"
     c = _cmd_norm(cmd)
     if not c.strip():
         return None

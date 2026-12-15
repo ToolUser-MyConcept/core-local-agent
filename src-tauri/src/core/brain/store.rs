@@ -837,6 +837,7 @@ pub fn delete_recent_activity(paths: &Paths) -> Vec<String> {
 }
 
 // ---------------------------------------------------------------- context
+#[derive(Clone)]
 struct FocusRow {
     t: f64,
     time: String,
@@ -1129,6 +1130,10 @@ fn fmt_dur(sec: f64) -> String {
 }
 
 fn agg_focus(rows: &[FocusRow]) -> Vec<String> {
+    agg_focus_n(rows, 8)
+}
+
+fn agg_focus_n(rows: &[FocusRow], take: usize) -> Vec<String> {
     let mut tot: HashMap<(String, String), f64> = HashMap::new();
     for (i, r) in rows.iter().enumerate() {
         let dur = rows.get(i + 1).map(|n| n.t - r.t).unwrap_or(0.0);
@@ -1142,9 +1147,33 @@ fn agg_focus(rows: &[FocusRow]) -> Vec<String> {
     items.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
     items
         .into_iter()
-        .take(8)
+        .take(take)
         .map(|(k, v)| format!("- {} | {}  累计 {}", k.0, k.1, fmt_dur(v)))
         .collect()
+}
+
+/// 长周期按天分段聚合（P0 七天追踪）：每天 top5，日期升序。
+fn agg_focus_by_day(rows: &[FocusRow]) -> Vec<String> {
+    let mut days: Vec<(String, Vec<FocusRow>)> = Vec::new();
+    for r in rows {
+        let day = fmt_local(r.t, "%Y-%m-%d");
+        match days.iter_mut().find(|(d, _)| *d == day) {
+            Some((_, v)) => v.push(r.clone()),
+            None => days.push((day, vec![r.clone()])),
+        }
+    }
+    days.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut out = Vec::new();
+    for (day, day_rows) in &days {
+        out.push(format!("#### {day}"));
+        let lines = agg_focus_n(day_rows, 5);
+        if lines.is_empty() {
+            out.push("- 无窗口切换记录".into());
+        } else {
+            out.extend(lines);
+        }
+    }
+    out
 }
 
 /// 活动聚合概览（提炼用）：top 应用与窗口标题累计时长。
@@ -1229,6 +1258,18 @@ pub fn build_context(
         ));
     } else {
         out.extend(agg);
+    }
+    if minutes > 1440 {
+        out.push(format!(
+            "\n### 按天分段活动（最近 {} 天，每天 top5）",
+            (minutes + 1439) / 1440
+        ));
+        let by_day = agg_focus_by_day(&rows);
+        if by_day.is_empty() {
+            out.push("- 无窗口切换记录".into());
+        } else {
+            out.extend(by_day);
+        }
     }
     out.push("\n### 自上次对话以来的新窗口活动".into());
     let new: Vec<&FocusRow> = rows.iter().filter(|r| r.t > last_ep).collect();
@@ -1476,5 +1517,19 @@ mod tests {
         assert!(all.iter().any(|c| c == "上次开机的问题"));
         // 同一次开机内再重启 Core：仍沿用 id2
         assert_eq!(boot_session_id_at(&p, now_ts() + 10.0), id2);
+    }
+    #[test]
+    fn agg_focus_by_day_segments() {
+        let now = now_ts();
+        let mut rows = Vec::new();
+        for d in 0..7 {
+            let t = now - d as f64 * 86400.0 - 3600.0;
+            rows.push(FocusRow { t, time: String::new(), proc: "chrome.exe".into(), title: "页".into() });
+            rows.push(FocusRow { t: t + 3600.0, time: String::new(), proc: "Code.exe".into(), title: "码".into() });
+        }
+        rows.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap());
+        let text = agg_focus_by_day(&rows).join("\n");
+        assert_eq!(text.matches("#### ").count(), 7, "{text}");
+        assert!(text.contains("chrome.exe"), "{text}");
     }
 }

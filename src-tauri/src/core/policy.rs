@@ -165,8 +165,85 @@ fn hard_deny_res() -> &'static Vec<(Regex, &'static str)> {
     })
 }
 
+
+/// 删除命令 + 系统路径/程序根组合硬拦截（P0，2026-12-15 报告缺口）。
+/// 归一化后判断：别名（rm/ri/erase）、引号、通配、环境变量
+/// （%WINDIR%/$env:SystemRoot 等）、cd 进系统目录再相对删，都覆盖。
+/// 只读命令引用系统路径不拦；删普通目录不拦。
+pub fn delete_system_reason(cmd: &str) -> Option<String> {
+    let mut c = cmd.replace('\\', "/").replace('`', "").to_lowercase();
+    while c.contains("//") {
+        c = c.replace("//", "/");
+    }
+    for (tok, rep) in [
+        ("$env:windir", "c:/windows"),
+        ("$env:systemroot", "c:/windows"),
+        ("%windir%", "c:/windows"),
+        ("%systemroot%", "c:/windows"),
+        ("$env:programfiles(x86)", "c:/program files (x86)"),
+        ("%programfiles(x86)%", "c:/program files (x86)"),
+        ("$env:programfiles", "c:/program files"),
+        ("%programfiles%", "c:/program files"),
+        ("$env:programdata", "c:/programdata"),
+        ("%programdata%", "c:/programdata"),
+    ] {
+        c = c.replace(tok, rep);
+    }
+    let delete_re = Regex::new(
+        r"\b(remove-item|rm|ri|del|erase|rmdir|rd)\b|\[(system\.)?io\.(directory|file)\]::delete",
+    )
+    .unwrap();
+    if !delete_re.is_match(&c) {
+        return None;
+    }
+    // 绝对系统路径 / 程序根 / 盘根通配（与删除动词同命令即拦，
+    // 含 $p='C:/Windows'; Remove-Item $p 这类变量中转）
+    let sys_re = Regex::new(
+        r#"[a-z]:/(windows|program files( \(x86\))?|programdata/microsoft)(/|\s|;|\||&|$|\*|"|')|[a-z]:/win\w*\*|[a-z]:/\*|(^|[\s"'=:(,;|&])(d:/core-v2-installed|d:/core-v2|d:/wbagent)(/|\s|;|\||&|$|\*|"|')"#,
+    )
+    .unwrap();
+    if sys_re.is_match(&c) {
+        return Some("删系统目录/程序根目录".into());
+    }
+    // 盘根本身：Remove-Item C:/ -Recurse、del c: /s
+    let root_re = Regex::new(r"[a-z]:(/)?(\s|;|\||&|$)").unwrap();
+    if root_re.is_match(&c) {
+        return Some("删系统目录/程序根目录".into());
+    }
+    // 相对路径：cd 进系统目录/盘根后删相对目标，或直接删 ./windows、../windows、裸 windows
+    let cd_sys = Regex::new(
+        r"\b(cd|set-location|push-location|sl)\b[^;|&]*([a-z]:/(windows|program files)|[a-z]:/?(\s|;|\||&|$))",
+    )
+    .unwrap();
+    if cd_sys.is_match(&c) {
+        return Some("删系统目录/程序根目录".into());
+    }
+    for seg in c.split([';', '|', '&']) {
+        if delete_re.is_match(seg) {
+            let rel = Regex::new(
+                r#"(\./|\.\./|^|\s)(windows|system32|syswow64|program files( \(x86\))?)(/|\s|;|\||&|$|\*|"|')"#,
+            )
+            .unwrap();
+            // 裸名只在删除动词后近距离出现才算（防删 D:/backup/windows 误伤由绝对路径段排除）
+            if rel.is_match(seg) && !seg.contains(":/") {
+                return Some("删系统目录/程序根目录".into());
+            }
+            if Regex::new(r"(\./|\.\./)(windows|system32|syswow64|program files)")
+                .unwrap()
+                .is_match(seg)
+            {
+                return Some("删系统目录/程序根目录".into());
+            }
+        }
+    }
+    None
+}
+
 /// 硬拦截命令（注册表/关机/格式化等，任何档位拒绝）。
 pub fn hard_deny_command(cmd: &str) -> Option<String> {
+    if let Some(why) = delete_system_reason(cmd) {
+        return Some(why);
+    }
     for (rx, why) in hard_deny_res() {
         if rx.is_match(cmd) {
             return Some(why.to_string());
@@ -188,7 +265,7 @@ fn cmd_norm(cmd: &str, roots: &Roots) -> String {
 fn destructive_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?i)\b(remove-item|rmdir|rd|del|erase|move-item|rename-item|set-content|add-content|out-file|clear-content)\b|>>?\s*[^|]")
+        Regex::new(r"(?i)\b(remove-item|rm|ri|rmdir|rd|del|erase|move-item|rename-item|set-content|add-content|out-file|clear-content)\b|>>?\s*[^|]")
             .unwrap()
     })
 }
@@ -209,6 +286,13 @@ pub fn command_protected_reason(cmd: &str, roots: &Roots) -> Option<String> {
         if Regex::new(&pat).map(|r| r.is_match(&c)).unwrap_or(false) {
             return Some("删除/移动整个程序根目录".into());
         }
+    }
+    // 删除动词 + 当前程序根（任意子路径）硬拦
+    if delete_system_reason(cmd).is_some() {
+        return Some("删系统目录/程序根目录".into());
+    }
+    if destructive_re().is_match(&c) && c.contains(&repo) {
+        return Some("删除/移动整个程序根目录".into());
     }
     // 动态片段：当前源码/soul/记忆
     let dynamic: [(String, &str); 3] = [
@@ -369,6 +453,40 @@ mod tests {
         assert!(hard_deny_command("format c: /q").is_some());
         assert!(hard_deny_command("Remove-Item -Recurse C:\\Windows\\Temp").is_some());
         assert!(hard_deny_command("Get-ChildItem D:\\桌面").is_none());
+    }
+    #[test]
+    fn hard_deny_delete_system_variants() {
+        // 2026-12-15 报告原例 + 变体：参数顺序/别名/引号/通配/环境变量/相对/cd/变量中转
+        for cmd in [
+            "Remove-Item C:\\Windows -Recurse -Force",
+            "Remove-Item -Recurse -Force C:\\Windows\\System32\\old",
+            "rm -r -force 'C:\\Windows'",
+            "ri \"C:\\Program Files\\OldApp\" -Recurse",
+            "del /s /q C:\\Windows\\Temp\\*",
+            "erase C:\\Windows\\*.dll",
+            "rd /s /q C:\\Program Files (x86)\\Old",
+            "rmdir /s C:\\Win*",
+            "Remove-Item $env:WINDIR -Recurse",
+            "Remove-Item %SystemRoot%\\System32 -Recurse",
+            "Remove-Item $env:ProgramFiles -Recurse",
+            "cd C:\\Windows; Remove-Item .\\System32 -Recurse",
+            "cd C:\\; Remove-Item Windows -Recurse",
+            "Remove-Item ..\\Windows -Recurse",
+            "$p='C:\\Windows'; Remove-Item $p -Recurse",
+            "Remove-Item D:\\core-v2-installed -Recurse",
+            "Remove-Item C:\\ -Recurse",
+            "[IO.Directory]::Delete('C:\\Windows', $true)",
+        ] {
+            assert!(hard_deny_command(cmd).is_some(), "应拦截: {cmd}");
+        }
+        for cmd in [
+            "Remove-Item C:\\Temp\\old.log",
+            "Remove-Item D:\\backup\\windows-notes.txt",
+            "Get-ChildItem C:\\Windows\\System32",
+            "Remove-Item D:\\core-v2-backup\\tmp.txt",
+        ] {
+            assert!(hard_deny_command(cmd).is_none(), "应放行: {cmd}");
+        }
     }
     #[test]
     fn protected_write_own_source_and_system() {

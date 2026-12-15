@@ -4,7 +4,9 @@
 //! （环境变量优先，其次 Windows 注册表 Internet Settings）。
 
 use std::io::Read;
-use std::time::Duration;
+use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
 
@@ -191,6 +193,85 @@ fn registry_proxy() -> Option<String> {
     None
 }
 
+/// 本地代理端口是否活着：host 是 localhost/127.0.0.1 时 TCP 探活，
+/// 失效（如环境变量残留旧端口 62310）视为不可用。远程代理不探活。
+fn proxy_alive(proxy: &str) -> bool {
+    let rest = proxy.split("://").nth(1).unwrap_or(proxy);
+    let hostport = rest.split('/').next().unwrap_or("");
+    let hostport = hostport.rsplit('@').next().unwrap_or(hostport);
+    let (host, port) = match hostport.rsplit_once(':') {
+        Some((h, p)) => (h.trim_matches(['[', ']']), p.parse::<u16>().unwrap_or(0)),
+        None => (hostport, 0),
+    };
+    if port == 0 {
+        return false;
+    }
+    if !matches!(host, "127.0.0.1" | "localhost" | "::1") {
+        return true;
+    }
+    let addr = format!("127.0.0.1:{port}");
+    match addr.to_socket_addrs().ok().and_then(|mut a| a.next()) {
+        Some(sa) => TcpStream::connect_timeout(&sa, Duration::from_millis(300)).is_ok(),
+        None => false,
+    }
+}
+
+/// 统一代理解析（P0 代理统一）：环境变量优先，但本地端口失效时
+/// 自动落到 Windows 注册表系统代理；两者都失效则直连。
+/// 模型/搜索/抓取/MCP 共用同一结果，60 秒缓存（代理软件换端口可自愈）。
+/// 不改用户系统环境变量。
+pub fn resolved_proxy() -> Option<String> {
+    static CACHE: Mutex<Option<(Instant, Option<String>)>> = Mutex::new(None);
+    if let Ok(guard) = CACHE.lock() {
+        if let Some((at, ref v)) = *guard {
+            if at.elapsed() < Duration::from_secs(60) {
+                return v.clone();
+            }
+        }
+    }
+    let picked = env_proxy()
+        .filter(|p| proxy_alive(p))
+        .or_else(|| registry_proxy().filter(|p| proxy_alive(p)));
+    if let Ok(mut guard) = CACHE.lock() {
+        *guard = Some((Instant::now(), picked.clone()));
+    }
+    picked
+}
+
+/// 给子进程（MCP）用的统一代理环境：与模型/搜索同一解析结果。
+pub fn proxy_env() -> Vec<(String, String)> {
+    let no_proxy = {
+        let cur = std::env::var("NO_PROXY")
+            .or_else(|_| std::env::var("no_proxy"))
+            .unwrap_or_default();
+        let mut parts: Vec<String> = cur
+            .split(',')
+            .map(|x| x.trim().to_string())
+            .filter(|x| !x.is_empty())
+            .collect();
+        for h in ["localhost", "127.0.0.1", "::1"] {
+            if !parts.iter().any(|x| x == h) {
+                parts.push(h.to_string());
+            }
+        }
+        parts.join(",")
+    };
+    match resolved_proxy() {
+        Some(p) => vec![
+            ("HTTP_PROXY".into(), p.clone()),
+            ("HTTPS_PROXY".into(), p.clone()),
+            ("http_proxy".into(), p.clone()),
+            ("https_proxy".into(), p),
+            ("NO_PROXY".into(), no_proxy.clone()),
+            ("no_proxy".into(), no_proxy),
+        ],
+        None => vec![
+            ("NO_PROXY".into(), no_proxy.clone()),
+            ("no_proxy".into(), no_proxy),
+        ],
+    }
+}
+
 fn no_proxy_match(host: &str) -> bool {
     if host == "localhost" || host == "127.0.0.1" || host == "::1" {
         return true;
@@ -232,7 +313,7 @@ fn http_agent_redirects(
         .timeout(Duration::from_secs(timeout_secs.max(5)));
     let want = use_proxy.unwrap_or(true);
     if want {
-        if let Some(proxy) = env_proxy().or_else(registry_proxy) {
+        if let Some(proxy) = resolved_proxy() {
             if let Ok(p) = ureq::Proxy::new(&proxy) {
                 builder = builder.proxy(p);
             }
@@ -1073,5 +1154,15 @@ mod tests {
         assert_eq!(reply.calls.len(), 1);
         assert_eq!(reply.calls[0].name, "read_memory");
         server.join().unwrap();
+    }
+    #[test]
+    fn proxy_alive_dead_local_port() {
+        // 失效本地端口（报告 62310 型）判死；远程不探活；格式坏判死
+        assert!(!proxy_alive("http://127.0.0.1:62310"));
+        assert!(proxy_alive("http://proxy.example.com:8080"));
+        assert!(!proxy_alive("not-a-proxy"));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert!(proxy_alive(&format!("http://127.0.0.1:{port}")));
     }
 }
