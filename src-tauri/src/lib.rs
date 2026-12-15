@@ -379,9 +379,65 @@ fn apply_ui_state(app: &AppHandle, from: UiState, to: UiState) {
     }
 }
 
+fn hotkey_log(msg: &str) {
+    let path = home_dir().join(".wbagent").join("hotkey.log");
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "{} {msg}", chrono::Local::now().format("%H:%M:%S%.3f"));
+    }
+}
+
+fn shortcut_pair() -> (Shortcut, Shortcut) {
+    (
+        Shortcut::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::Space),
+        Shortcut::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyV),
+    )
+}
+
+/// 热键注册看守：启动时旧实例未退干净会抢注冲突
+/// （ERROR_HOTKEY_ALREADY_REGISTERED），此前错误被吞、无重试，
+/// 热键整段失效关不掉面板（2026-12-15 用户反馈，外部探测证实
+/// 两热键均未被本进程注册）。改为持续自愈：未注册就重试，
+/// 失败只记一次日志，恢复时再记。
+fn spawn_shortcut_guard(app: AppHandle) {
+    std::thread::spawn(move || {
+        let (space_key, v_key) = shortcut_pair();
+        let mut fail_logged = false;
+        loop {
+            if app.state::<ShellState>().exiting.load(Ordering::SeqCst) {
+                return;
+            }
+            let gs = app.global_shortcut();
+            let mut all_registered = true;
+            for (name, key) in [("space", space_key), ("v", v_key)] {
+                if !gs.is_registered(key) {
+                    all_registered = false;
+                    match gs.register(key) {
+                        Ok(()) => hotkey_log(&format!("{name} 注册成功")),
+                        Err(e) => {
+                            if !fail_logged {
+                                hotkey_log(&format!("{name} 注册失败（将重试）: {e}"));
+                                fail_logged = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if all_registered && fail_logged {
+                hotkey_log("热键已全部恢复注册");
+                fail_logged = false;
+            }
+            std::thread::sleep(Duration::from_secs(2));
+        }
+    });
+}
+
 fn handle_shortcut_key(app: &AppHandle, key: ShortcutKey) {
     let from = current_ui_state(app);
     let to = next_state(from, key);
+    hotkey_log(&format!("{key:?} {from:?} -> {to:?}"));
     apply_ui_state(app, from, to);
 }
 
@@ -832,16 +888,7 @@ pub fn run() {
             }
             spawn_watchdog(handle.clone(), gate_info);
             spawn_webview_reclaimer(handle.clone());
-            let space_key = Shortcut::new(
-                Some(Modifiers::CONTROL | Modifiers::ALT),
-                Code::Space,
-            );
-            let v_key = Shortcut::new(
-                Some(Modifiers::CONTROL | Modifiers::ALT),
-                Code::KeyV,
-            );
-            let _ = handle.global_shortcut().register(space_key);
-            let _ = handle.global_shortcut().register(v_key);
+            spawn_shortcut_guard(handle.clone());
             hide_global_hotkey_window();
             std::thread::spawn(|| {
                 for _ in 0..5 {

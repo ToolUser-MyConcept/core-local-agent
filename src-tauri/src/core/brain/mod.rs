@@ -454,7 +454,11 @@ impl BrainService {
     ) -> Option<(String, String)> {
         let lang = if store::cfg_str(cfg, "language") == "en" { "en" } else { "zh" };
         let model = store::cfg_str(cfg, "model");
-        let context = match kind {
+        // 缓存键只认场景本身：感知类只用前台窗口，活动概览只进
+        // 生成上下文、不进键。概览含不断增长的时长，进键会让键
+        // 每轮都变、缓存永远不命中，180 秒节流下半小时烧完
+        // 20 次后台预算，之后整天回退通用按钮（2026-12-15 实证）。
+        let (key_basis, context) = match kind {
             "perception" => {
                 let p = match perception {
                     Some(p) => p.to_string(),
@@ -465,21 +469,26 @@ impl BrainService {
                 }
                 // 附最近活动概览帮模型判断场景（脱敏后、限长）
                 let digest = store::activity_digest(&self.paths, cfg, 0.05);
-                format!("当前前台窗口：{p}\n最近活动概览：\n{}", store::truncate_chars(&digest, 800))
+                let context = format!(
+                    "当前前台窗口：{p}\n最近活动概览：\n{}",
+                    store::truncate_chars(&digest, 800)
+                );
+                (p, context)
             }
             "reply" => {
                 let msgs = store::session_current_messages(&self.paths);
                 let last_a = msgs.iter().rev().find(|m| m["role"] == "assistant")?;
                 let last_q = msgs.iter().rev().find(|m| m["role"] == "user");
-                format!(
+                let context = format!(
                     "用户刚问：{}\nAI 刚答：{}",
                     store::truncate_chars(last_q.map(|m| m["content"].as_str().unwrap_or("")).unwrap_or(""), 500),
                     store::truncate_chars(last_a["content"].as_str().unwrap_or(""), 1000)
-                )
+                );
+                (context.clone(), context)
             }
             _ => return None,
         };
-        let key = suggest_key(kind, &context, lang, model);
+        let key = suggest_key(kind, &key_basis, lang, model);
         Some((key, context))
     }
 
@@ -578,9 +587,29 @@ impl BrainService {
         );
         // reply 类模型可判断 0 条：合法空数组也要缓存，避免反复生成烧额度；
         // 解析失败（None）不缓存，前端同样不显示，绝不硬塞通用款。
-        let parsed = reply
-            .ok()
-            .and_then(|r| parse_suggestions_opt(&r.text, kind));
+        // 成败落日志（只记 kind/错误类/条数，不记上下文与 key），
+        // 预算耗尽等失败此前静默无痕，排查无从下手。
+        let parsed = match reply {
+            Ok(r) => {
+                let parsed = parse_suggestions_opt(&r.text, kind);
+                suggestions_log(
+                    &self.paths,
+                    &format!(
+                        "{kind} generated={} chips={}",
+                        parsed.is_some(),
+                        parsed.as_ref().map(|c| c.len()).unwrap_or(0)
+                    ),
+                );
+                parsed
+            }
+            Err(e) => {
+                suggestions_log(
+                    &self.paths,
+                    &format!("{kind} failed kind={} status={:?}", e.kind, e.status),
+                );
+                None
+            }
+        };
         let generated = parsed.is_some();
         {
             let mut inner = self.suggest.lock().unwrap();
@@ -1093,6 +1122,18 @@ pub fn parse_suggestions_opt(text: &str, kind: &str) -> Option<Vec<String>> {
 
 fn suggestions_path(paths: &Paths) -> std::path::PathBuf {
     paths.agent_dir.join("suggestions_cache.json")
+}
+
+fn suggestions_log(paths: &Paths, msg: &str) {
+    use std::io::Write;
+    let path = paths.agent_dir.join("suggestions.log");
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(
+            f,
+            "{} {msg}",
+            chrono::Local::now().format("%Y-%m-%dT%H:%M:%S")
+        );
+    }
 }
 
 fn load_suggestions(paths: &Paths) -> SuggestInner {
