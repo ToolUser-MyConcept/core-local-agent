@@ -10,9 +10,17 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::sync::Mutex;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+mod core;
+use core::audit::AuditLog;
+use core::gate::{ApprovalRegistry, Gate};
+use core::policy::Roots;
+use core::scheduler::Scheduler;
+use core::watchdog::{WatchAction, Watchdog};
 
 use rand::distributions::Alphanumeric;
 use rand::Rng;
@@ -32,6 +40,8 @@ struct ServiceInfo {
 struct ShellState {
     info: Mutex<Option<ServiceInfo>>,
     child: Mutex<Option<Child>>,
+    gate: Mutex<Option<ServiceInfo>>,
+    exiting: AtomicBool,
 }
 
 fn repo_root() -> Option<PathBuf> {
@@ -71,7 +81,7 @@ fn python_exe() -> String {
 }
 
 /// 拉起 Python 服务，读其就绪行拿到随机端口；令牌由本壳生成注入。
-fn spawn_service() -> Result<(ServiceInfo, Child), String> {
+fn spawn_service(gate: Option<&ServiceInfo>) -> Result<(ServiceInfo, Child), String> {
     let root = repo_root().ok_or("找不到 code/agent/service.py（设 CORE_HOME）")?;
     let token: String = rand::thread_rng()
         .sample_iter(&Alphanumeric)
@@ -84,6 +94,15 @@ fn spawn_service() -> Result<(ServiceInfo, Child), String> {
         .arg("0")
         .env("CORE_SERVICE_TOKEN", &token)
         .env("CORE_HOME", &root)
+        .env(
+            "CORE_GATE_URL",
+            gate.map(|g| format!("http://127.0.0.1:{}", g.port))
+                .unwrap_or_default(),
+        )
+        .env(
+            "CORE_GATE_TOKEN",
+            gate.map(|g| g.token.clone()).unwrap_or_default(),
+        )
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
     #[cfg(windows)]
@@ -189,6 +208,16 @@ fn service_info(state: State<ShellState>) -> Result<ServiceInfo, String> {
 }
 
 #[tauri::command]
+fn gate_info(state: State<ShellState>) -> Result<ServiceInfo, String> {
+    state
+        .gate
+        .lock()
+        .unwrap()
+        .clone()
+        .ok_or_else(|| "Rust 核心门控未就绪".to_string())
+}
+
+#[tauri::command]
 fn show_window(app: AppHandle, label: String) {
     if let Some(win) = app.get_webview_window(&label) {
         let _ = win.show();
@@ -203,6 +232,7 @@ fn hide_self(window: tauri::Window) {
 
 #[tauri::command]
 fn quit_app(app: AppHandle, state: State<ShellState>) {
+    state.exiting.store(true, Ordering::SeqCst);
     if let Some(mut child) = state.child.lock().unwrap().take() {
         let _ = child.kill();
         let _ = child.wait();
@@ -226,6 +256,98 @@ fn dock_panel(app: &AppHandle) {
             ));
         }
     }
+}
+
+
+fn home_dir() -> PathBuf {
+    std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("."))
+}
+
+/// 启动 Rust 核心门控服务：权限/硬拦截/审批/调度/审计。
+fn start_core_gate() -> Option<ServiceInfo> {
+    let root = repo_root()?;
+    let home = home_dir();
+    let roots = Roots::new(home.clone(), root);
+    let agent_dir = home.join(".wbagent");
+    let gate = Arc::new(Gate {
+        config_path: agent_dir.join("config.json"),
+        audit: Arc::new(AuditLog::new(agent_dir)),
+        approvals: Arc::new(ApprovalRegistry::new()),
+        approval_timeout: Duration::from_secs(300),
+        roots,
+    });
+    let scheduler = Arc::new(Scheduler::new(2, Duration::from_secs(900)));
+    let token: String = rand::thread_rng()
+        .sample_iter(&Alphanumeric)
+        .take(40)
+        .map(char::from)
+        .collect();
+    match core::server::start(gate, scheduler, token) {
+        Ok(server) => Some(ServiceInfo { port: server.port, token: server.token }),
+        Err(e) => {
+            eprintln!("[core] 门控服务启动失败: {e}");
+            None
+        }
+    }
+}
+
+/// 看门狗线程：盯 Python 服务子进程与心跳文件，崩溃/假死自动拉起，
+/// 用户主动退出（exiting 标记或 user_exit.flag）不拉起。
+fn spawn_watchdog(app: AppHandle, gate_info: Option<ServiceInfo>) {
+    std::thread::spawn(move || {
+        let mut wd = Watchdog::new();
+        wd.note_launched(Instant::now());
+        let heartbeat = home_dir().join(".wbagent").join("service_heartbeat.json");
+        let exit_flag = home_dir().join(".wbagent").join("user_exit.flag");
+        loop {
+            std::thread::sleep(Duration::from_secs(2));
+            let state = app.state::<ShellState>();
+            if state.exiting.load(Ordering::SeqCst) {
+                return;
+            }
+            let (alive, _) = {
+                let mut child_guard = state.child.lock().unwrap();
+                match child_guard.as_mut() {
+                    Some(child) => match child.try_wait() {
+                        Ok(Some(_)) => (false, ()),
+                        Ok(None) => (true, ()),
+                        Err(_) => (false, ()),
+                    },
+                    None => (false, ()),
+                }
+            };
+            let heartbeat_age = std::fs::metadata(&heartbeat)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok());
+            let user_exit = exit_flag.exists();
+            match wd.tick(Instant::now(), alive, heartbeat_age, user_exit) {
+                WatchAction::None | WatchAction::Backoff => {}
+                action => {
+                    if action == WatchAction::KillAndRelaunch {
+                        if let Some(mut child) =
+                            state.child.lock().unwrap().take()
+                        {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                        }
+                    }
+                    eprintln!("[core] 看门狗拉起 Python 服务: {action:?}");
+                    match spawn_service(gate_info.as_ref()) {
+                        Ok((info, child)) => {
+                            *state.info.lock().unwrap() = Some(info);
+                            *state.child.lock().unwrap() = Some(child);
+                            wd.note_launched(Instant::now());
+                        }
+                        Err(e) => eprintln!("[core] 看门狗拉起失败: {e}"),
+                    }
+                }
+            }
+        }
+    });
 }
 
 pub fn run() {
@@ -265,6 +387,7 @@ pub fn run() {
         )
         .invoke_handler(tauri::generate_handler![
             service_info,
+            gate_info,
             show_window,
             hide_self,
             quit_app
@@ -278,7 +401,13 @@ pub fn run() {
         })
         .setup(move |app| {
             let handle = app.handle().clone();
-            match spawn_service() {
+            // 第二阶段：Rust 核心门控先行，Python 服务经环境变量接入
+            let gate_info = start_core_gate();
+            if let Some(gi) = &gate_info {
+                *handle.state::<ShellState>().gate.lock().unwrap() =
+                    Some(gi.clone());
+            }
+            match spawn_service(gate_info.as_ref()) {
                 Ok((info, child)) => {
                     let state = handle.state::<ShellState>();
                     *state.info.lock().unwrap() = Some(info);
@@ -286,6 +415,7 @@ pub fn run() {
                 }
                 Err(e) => eprintln!("[core] {e}"),
             }
+            spawn_watchdog(handle.clone(), gate_info);
             let summon = Shortcut::new(
                 Some(Modifiers::CONTROL | Modifiers::ALT),
                 Code::Space,
@@ -306,6 +436,7 @@ pub fn run() {
     app.run(|app, event| {
         if let tauri::RunEvent::Exit = event {
             let state = app.state::<ShellState>();
+            state.exiting.store(true, Ordering::SeqCst);
             if let Some(mut child) = state.child.lock().unwrap().take() {
                 let _ = child.kill();
                 let _ = child.wait();

@@ -37,6 +37,8 @@ export interface Candidate {
 
 let base = "";
 let token = "";
+let gateBase = "";
+let gateToken = "";
 
 export async function initApi(): Promise<void> {
   const params = new URLSearchParams(location.search);
@@ -54,6 +56,14 @@ export async function initApi(): Promise<void> {
       );
       base = `http://127.0.0.1:${info.port}`;
       token = info.token;
+      // 第二阶段：Rust 核心门控（审批注册表在 Rust）
+      try {
+        const gate = await invoke<{ port: number; token: string }>("gate_info");
+        gateBase = `http://127.0.0.1:${gate.port}`;
+        gateToken = gate.token;
+      } catch {
+        gateBase = "";
+      }
       return;
     } catch (e) {
       lastErr = e;
@@ -86,8 +96,31 @@ export const api = {
       "GET",
       `/job?id=${encodeURIComponent(id)}`,
     ),
-  approve: (id: string, approved: boolean) =>
-    call<{ ok: boolean }>("POST", "/approve", { id, approved }),
+  approve: async (id: string, approved: boolean) => {
+    // Rust 审批注册表优先；旧 Python 事件审批兜底
+    if (gateBase) {
+      const resp = await fetch(gateBase + "/approval/decide", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Core-Token": gateToken },
+        body: JSON.stringify({ id, approved }),
+      });
+      if (resp.ok) return { ok: true };
+    }
+    return call<{ ok: boolean }>("POST", "/approve", { id, approved });
+  },
+  gatePending: async (): Promise<
+    { id: string; title: string; detail: string }[]
+  > => {
+    if (!gateBase) return [];
+    const resp = await fetch(gateBase + "/approval/pending", {
+      headers: { "X-Core-Token": gateToken },
+    });
+    if (!resp.ok) return [];
+    const data = (await resp.json()) as {
+      pending: { id: string; title: string; detail: string }[];
+    };
+    return data.pending ?? [];
+  },
   settings: (patch: Record<string, unknown>) =>
     call<CoreState>("POST", "/settings", patch),
   apiKey: (key: string, provider?: string) =>

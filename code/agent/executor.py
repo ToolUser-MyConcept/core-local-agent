@@ -21,6 +21,7 @@ import threading
 
 import config
 import policy
+import rust_gate
 
 AUDIT_PATH = os.path.join(config.AGENT_DIR, "audit.log")
 AUDIT_MAX_BYTES = 5 * 1024 * 1024
@@ -98,6 +99,9 @@ def _rotate_audit(now=None):
 
 
 def audit(action, detail, mode, decision, result=""):
+    # 第二阶段：审计由 Rust 核心统一写（同文件）；不可达回退本地写
+    if rust_gate.audit(action, detail, mode, decision, result):
+        return
     try:
         os.makedirs(config.AGENT_DIR, exist_ok=True)
         rec = {
@@ -117,8 +121,15 @@ def audit(action, detail, mode, decision, result=""):
 
 
 # ---------------------------------------------------------------- 权限门
-def _gate(cfg, approve, title, detail):
-    """返回 (允许?, 拒绝说明)。approve(title, detail)->bool 由界面提供。"""
+def _gate(cfg, approve, title, detail, command="", path="",
+          args_text="", check_kind=""):
+    """返回 (允许?, 拒绝说明)。第二阶段先经 Rust 核心决策
+    （档位由 Rust 读配置，硬检+审批都在 Rust），Python 为第二道。"""
+    rust = rust_gate.gate_exec(title, title, detail, command=command,
+                               path=path, args_text=args_text,
+                               check_kind=check_kind)
+    if rust is not None:
+        return rust
     mode = cfg.get("permission_mode", "approve")
     if mode == "chat":
         audit(title, detail, mode, "denied-chat")
@@ -232,7 +243,8 @@ def write_file(path, content, cfg, approve=None, append=False):
     detail = "%s文件: %s（%d 字符）%s" % (
         "追加" if append else "写入", path, len(str(content)),
         "" if inside else "\n注意：不在默认可写范围 %s 内" % "、".join(roots))
-    ok, msg = _gate(cfg, approve, "写文件", detail)
+    ok, msg = _gate(cfg, approve, "写文件", detail, path=path,
+                    check_kind="write")
     if not ok:
         return msg
     try:
@@ -456,6 +468,12 @@ def mcp_list_tools(cfg, server=None):
 
 
 def mcp_call(server, tool, arguments, cfg, approve=None):
+    import json as _json
+    why = rust_gate.check("mcp", "mcp_call",
+                          args_text=_json.dumps(arguments or {},
+                                                ensure_ascii=False))
+    if why:
+        return why if why.startswith("硬拦截") else "硬拦截：%s。任何档位都不执行。" % why
     why = policy.args_protected_reason(arguments)
     if why:
         audit("mcp_call", "%s.%s" % (server, tool),

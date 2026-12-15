@@ -36,6 +36,7 @@ import budget      # noqa: E402
 import candidates  # noqa: E402
 import config      # noqa: E402
 import privacy     # noqa: E402
+import rust_gate   # noqa: E402
 import session     # noqa: E402
 
 APPROVAL_TIMEOUT = 300          # 秒；超时自动拒绝
@@ -112,7 +113,11 @@ class CoreService:
 
     # ------------------------------------------------------------ 审批
     def _approve(self, title, detail):
-        """工具层审批回调：在工作线程阻塞，决定经 /approve 回传。"""
+        """工具层审批回调：第二阶段经 Rust 审批注册表阻塞等待
+        （前端轮询 Rust pending 并决定）；未接 Rust 时走事件+/approve。"""
+        rust = rust_gate.approve(title, detail)
+        if rust is not None:
+            return rust
         aid = uuid.uuid4().hex[:12]
         gate = threading.Event()
         with self._lock:
@@ -186,6 +191,19 @@ class CoreService:
         return job_id
 
     def _run_chat(self, job_id, text, voice_mode):
+        lease = rust_gate.scheduler_acquire()
+        if lease is None:
+            msg = "任务排队超时（Rust 调度槽忙），稍后再试。"
+            with self._lock:
+                self._jobs[job_id].update(status="error", error=msg)
+            self.emit("chat_error", job=job_id, error=msg)
+            return ""
+        try:
+            return self._run_chat_inner(job_id, text, voice_mode)
+        finally:
+            rust_gate.scheduler_release(lease)
+
+    def _run_chat_inner(self, job_id, text, voice_mode):
         def on_status(s):
             self.emit("status", job=job_id, text=str(s)[:300])
         try:
@@ -438,7 +456,23 @@ def serve(port=0, token=None, service=None):
     return httpd, token
 
 
+def _heartbeat_loop():
+    """写服务心跳文件，Rust 看门狗据此判假死（2 秒一写）。"""
+    path = os.path.join(config.AGENT_DIR, "service_heartbeat.json")
+    while True:
+        try:
+            os.makedirs(config.AGENT_DIR, exist_ok=True)
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"pid": os.getpid(), "ts": time.time()}, f)
+            os.replace(tmp, path)
+        except Exception:
+            pass
+        time.sleep(2)
+
+
 def main():
+    threading.Thread(target=_heartbeat_loop, daemon=True).start()
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=0)
     args = ap.parse_args()

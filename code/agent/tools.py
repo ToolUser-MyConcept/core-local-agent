@@ -18,6 +18,7 @@ import config  # noqa: E402
 import policy  # noqa: E402
 import context as ctx  # noqa: E402
 import executor  # noqa: E402
+import rust_gate  # noqa: E402
 
 MEMORY_DIR = config.MEMORY_DIR
 # P2 输入硬上限：执行层写死，模型参数调不高。
@@ -58,6 +59,15 @@ def _cfg():
     return _CTX["cfg"] or config.load()
 
 
+def _rust_read_block(path):
+    """Rust 核心敏感读硬检（第二阶段第一道）；返回拒绝原因或 None。"""
+    return rust_gate.check("read", "read", path=str(path or ""))
+
+
+def _rust_url_block(url):
+    return rust_gate.check("url", "web_fetch", url=str(url or ""))
+
+
 # ---------------------------------------------------------------- 安全检查
 def _in_memory_dir(path):
     try:
@@ -85,7 +95,7 @@ def get_activity(minutes=30):
 
 def list_dir(path):
     path = os.path.expandvars(os.path.expanduser(str(path)))
-    why = policy.sensitive_read_reason(path)
+    why = _rust_read_block(path) or policy.sensitive_read_reason(path)
     if why:
         executor.audit("list_dir", path, _cfg().get("permission_mode"),
                        "hard-denied:" + why)
@@ -130,7 +140,7 @@ def list_dir(path):
 
 def read_file(path, max_chars=MAX_READ_CHARS):
     path = os.path.expandvars(os.path.expanduser(str(path)))
-    why = policy.sensitive_read_reason(path)
+    why = _rust_read_block(path) or policy.sensitive_read_reason(path)
     if why:
         executor.audit("read_file", path, _cfg().get("permission_mode"),
                        "hard-denied:" + why)
@@ -152,7 +162,7 @@ def read_file(path, max_chars=MAX_READ_CHARS):
 
 def search_files(root, pattern, limit=100):
     root = os.path.expandvars(os.path.expanduser(str(root)))
-    why = policy.sensitive_read_reason(root)
+    why = _rust_read_block(root) or policy.sensitive_read_reason(root)
     if why:
         executor.audit("search_files", root, _cfg().get("permission_mode"),
                        "hard-denied:" + why)
@@ -242,7 +252,7 @@ _UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
 class _GuardedRedirect(__import__("urllib.request", fromlist=["x"]).HTTPRedirectHandler):
     """重定向到本机/私网时拒绝（SSRF 复检）。"""
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        why = policy.url_block_reason(newurl)
+        why = _rust_url_block(newurl) or policy.url_block_reason(newurl)
         if why:
             raise ValueError("重定向目标被拦截: %s" % why)
         return super().redirect_request(req, fp, code, msg, headers, newurl)
@@ -351,7 +361,7 @@ def web_fetch(url, max_chars=6000):
     url = str(url or "").strip()
     if len(url) > MAX_URL_CHARS:
         return "抓取失败: URL 过长"
-    why = policy.url_block_reason(url)
+    why = _rust_url_block(url) or policy.url_block_reason(url)
     if why:
         executor.audit("web_fetch", url, _cfg().get("permission_mode"),
                        "hard-denied:" + why)
@@ -647,6 +657,10 @@ def run(name, args):
     fn = _DISPATCH.get(name)
     if not fn:
         return "未知工具: %s" % name
+    _rust_tool = rust_gate.decide("tool", action=name, tool=name) \
+        if rust_gate.enabled() else None
+    if _rust_tool is not None and not _rust_tool.get("allowed"):
+        return _rust_tool.get("reason") or "该工具已被 Rust 核心关闭。"
     if _cfg().get("permission_mode", "approve") == "chat" and name in _CHAT_DENIED:
         executor.audit(name, str(args)[:300], "chat", "denied-chat")
         return "当前是「仅聊天」档，该工具已关闭（不截图、不联网、不写记忆、不执行）。"

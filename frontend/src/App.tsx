@@ -139,6 +139,28 @@ function Panel() {
     scrollRef.current?.scrollTo({ top: 1e9 });
   }, [msgs, status]);
 
+  // 第二阶段：轮询 Rust 审批注册表
+  useEffect(() => {
+    if (!state) return;
+    let alive = true;
+    const timer = setInterval(async () => {
+      const pending = await api.gatePending().catch(() => []);
+      if (!alive) return;
+      if (pending.length > 0) {
+        setApproval((cur) =>
+          cur && pending.some((p) => p.id === cur.id)
+            ? cur
+            : { id: pending[0].id, title: pending[0].title, detail: pending[0].detail },
+        );
+      }
+    }, 800);
+    return () => {
+      alive = false;
+      clearInterval(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [state !== null]);
+
   useEvents((e) => {
     if (e.type === "status") setStatus(String(e.text ?? ""));
     if (e.type === "approval")
