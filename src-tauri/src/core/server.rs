@@ -40,6 +40,7 @@ fn is_brain_route(route: &str) -> bool {
             | "/api-key"
             | "/candidates/decide"
             | "/activity/delete"
+            | "/suggestions"
             | "/voice/start"
             | "/voice/stop"
             | "/internal/voice/event"

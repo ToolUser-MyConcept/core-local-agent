@@ -257,16 +257,92 @@ function Panel() {
     await api.approve(id, approved).catch(() => {});
   };
 
-  const perceptionChips = [
+  const genericPerceptionChips = [
     t("suggest_what_doing", lang),
     t("suggest_summarize", lang),
     t("suggest_next", lang),
   ];
-  const replyChips = [
+  const genericReplyChips = [
     t("reply_expand", lang),
     t("reply_example", lang),
     t("reply_next_step", lang),
   ];
+  // AI 快捷建议：后端按场景生成/缓存/节流，/state 轮询带回；
+  // 未生成或失败时回退通用按钮，不阻塞 UI。
+  const perceptionChips =
+    state?.perception_suggestions?.length === 3
+      ? state.perception_suggestions
+      : genericPerceptionChips;
+  const aiReplyChips =
+    state?.reply_suggestions?.length === 3 ? state.reply_suggestions : null;
+  const lastAssistantIdx = msgs.reduce(
+    (acc, m, i) => (m.role === "assistant" ? i : acc),
+    -1,
+  );
+
+  // 面板可见且感知场景变化时请后端生成场景快捷对话；
+  // pending/throttled 时 30 秒后重试（后端最短间隔节流、走后台预算）。
+  const perception = state?.perception ?? "";
+  useEffect(() => {
+    if (!perception || view !== "chat") return;
+    let alive = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const tick = async () => {
+      if (!alive) return;
+      if (document.hidden) {
+        timer = setTimeout(tick, 30000);
+        return;
+      }
+      try {
+        const r = await api.suggestions("perception");
+        if (!alive) return;
+        if (r.source === "pending" || r.source === "throttled") {
+          timer = setTimeout(tick, 30000);
+        } else {
+          refresh();
+        }
+      } catch {
+        /* 服务暂不可达，/state 轮询会再带状态 */
+      }
+    };
+    tick();
+    return () => {
+      alive = false;
+      if (timer) clearTimeout(timer);
+    };
+  }, [perception, view, refresh]);
+
+  // AI 回复后同机制生成推荐回复（缓存键=该轮问答，重复打开不重复烧）
+  const lastAssistantText =
+    lastAssistantIdx >= 0 ? msgs[lastAssistantIdx].text : "";
+  useEffect(() => {
+    if (!lastAssistantText || view !== "chat") return;
+    let alive = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const tick = async () => {
+      if (!alive) return;
+      if (document.hidden) {
+        timer = setTimeout(tick, 30000);
+        return;
+      }
+      try {
+        const r = await api.suggestions("reply");
+        if (!alive) return;
+        if (r.source === "pending" || r.source === "throttled") {
+          timer = setTimeout(tick, 30000);
+        } else {
+          refresh();
+        }
+      } catch {
+        /* 同上 */
+      }
+    };
+    tick();
+    return () => {
+      alive = false;
+      if (timer) clearTimeout(timer);
+    };
+  }, [lastAssistantText, view, refresh]);
 
   return (
     <div className="panel floating">
@@ -351,7 +427,10 @@ function Panel() {
               {m.text}
               {view === "chat" && m.role === "assistant" && (
                 <span className="reply-chips">
-                  {replyChips.map((c) => (
+                  {(i === lastAssistantIdx && aiReplyChips
+                    ? aiReplyChips
+                    : genericReplyChips
+                  ).map((c) => (
                     <button key={c} className="chip small" disabled={busy} onClick={() => void sendText(c)}>
                       {c}
                     </button>

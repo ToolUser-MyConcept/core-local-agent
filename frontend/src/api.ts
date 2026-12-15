@@ -20,6 +20,8 @@ export interface CoreState {
   budget: Record<string, unknown>;
   retention_text: string;
   perception?: string;
+  perception_suggestions?: string[];
+  reply_suggestions?: string[];
 }
 
 export interface CoreEvent {
@@ -183,6 +185,12 @@ export const api = {
       "POST",
       "/candidates/decide",
       { id, confirm },
+    ),
+  suggestions: (kind: "perception" | "reply") =>
+    call<{ kind: string; suggestions: string[]; source: string }>(
+      "POST",
+      "/suggestions",
+      { kind },
     ),
   deleteActivity: () =>
     call<{ ok: boolean; removed: number }>("POST", "/activity/delete", {}),

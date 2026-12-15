@@ -452,7 +452,7 @@ pub struct Llm {
     key: String,
     pub model: String,
     base: String,
-    max_tokens: i64,
+    pub max_tokens: i64,
     pub think: String,
     anthropic: bool,
 }
