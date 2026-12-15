@@ -647,6 +647,65 @@ pub fn session_current_messages(paths: &Paths) -> Vec<Value> {
     msgs
 }
 
+/// 对话记录按日期分组：今日 / 昨日 / 两天之前（更早全部归第三组）。
+/// 数据来自 sessions/*.jsonl 每条记录的 ts；无 ts 时用会话文件名日期，
+/// legacy 归两天之前。每组最多回最近 200 条消息，不改动存档本身。
+pub fn session_grouped_messages(paths: &Paths) -> Value {
+    migrate_legacy(paths);
+    let today = chrono::Local::now().date_naive();
+    let yesterday = today - chrono::Duration::days(1);
+    let mut groups: std::collections::BTreeMap<&str, Vec<Value>> =
+        [("today", Vec::new()), ("yesterday", Vec::new()), ("earlier", Vec::new())]
+            .into_iter()
+            .collect();
+    let mut names: Vec<String> = std::fs::read_dir(sessions_dir(paths))
+        .map(|rd| {
+            rd.filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .filter(|n| n.ends_with(".jsonl"))
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    for name in &names {
+        let file_date = chrono::NaiveDate::parse_from_str(
+            name.get(..8).unwrap_or(""),
+            "%Y%m%d",
+        )
+        .ok();
+        for r in read_session(&sessions_dir(paths).join(name)) {
+            let ts = r.get("ts").and_then(|v| v.as_str()).unwrap_or("");
+            let date = chrono::NaiveDate::parse_from_str(ts.get(..10).unwrap_or(""), "%Y-%m-%d")
+                .ok()
+                .or(file_date);
+            let key = match date {
+                Some(d) if d == today => "today",
+                Some(d) if d == yesterday => "yesterday",
+                _ => "earlier",
+            };
+            let date_str = date.map(|d| d.format("%Y-%m-%d").to_string()).unwrap_or_default();
+            for (field, role) in [("q", "user"), ("a", "assistant")] {
+                if let Some(text) = r.get(field).and_then(|v| v.as_str()) {
+                    if !text.is_empty() {
+                        groups.get_mut(key).unwrap().push(json!({
+                            "role": role,
+                            "content": truncate_chars(text, 2000),
+                            "ts": ts,
+                            "date": date_str,
+                        }));
+                    }
+                }
+            }
+        }
+    }
+    let mut out = serde_json::Map::new();
+    for (key, msgs) in groups {
+        let start = msgs.len().saturating_sub(200);
+        out.insert(key.to_string(), Value::Array(msgs[start..].to_vec()));
+    }
+    Value::Object(out)
+}
+
 /// [(session_id, records)]，当前会话置顶，其余名字倒序。
 pub fn session_list(paths: &Paths) -> Vec<(String, Vec<Value>)> {
     migrate_legacy(paths);
@@ -1266,6 +1325,30 @@ mod tests {
         let (ok, _) = candidates_discard(&p, bad["id"].as_str().unwrap());
         assert!(ok);
         assert!(candidates_list(&p).is_empty());
+    }
+
+    #[test]
+    fn session_grouped_by_date() {
+        let p = tmp_paths("sessgrp");
+        let dir = sessions_dir(&p);
+        std::fs::create_dir_all(&dir).unwrap();
+        let today = chrono::Local::now().date_naive();
+        let fmt = |d: chrono::NaiveDate| d.format("%Y-%m-%d").to_string();
+        let write = |name: &str, ts: &str, q: &str| {
+            std::fs::write(
+                dir.join(name),
+                format!("{{\"ts\":\"{ts} 10:00:00\",\"q\":\"{q}\",\"a\":\"答\"}}\n"),
+            )
+            .unwrap();
+        };
+        write("a.jsonl", &fmt(today), "今天问");
+        write("b.jsonl", &fmt(today - chrono::Duration::days(1)), "昨天问");
+        write("c.jsonl", &fmt(today - chrono::Duration::days(5)), "更早问");
+        let g = session_grouped_messages(&p);
+        assert_eq!(g["today"].as_array().unwrap().len(), 2);
+        assert_eq!(g["today"][0]["content"], "今天问");
+        assert_eq!(g["yesterday"][0]["content"], "昨天问");
+        assert_eq!(g["earlier"][0]["content"], "更早问");
     }
 
     #[test]

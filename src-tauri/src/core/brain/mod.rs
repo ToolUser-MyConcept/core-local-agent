@@ -604,7 +604,10 @@ impl BrainService {
             ("GET", "/state") => (200, self.public_state()),
             ("GET", "/history") => (
                 200,
-                json!({"messages": store::session_current_messages(&self.paths)}),
+                json!({
+                    "messages": store::session_current_messages(&self.paths),
+                    "groups": store::session_grouped_messages(&self.paths),
+                }),
             ),
             ("GET", "/events") => {
                 let since: u64 = param("since").parse().unwrap_or(0);

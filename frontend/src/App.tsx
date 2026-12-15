@@ -7,6 +7,7 @@ import {
   initApi,
   quitApp,
   showWindow,
+  startDragSelf,
   type Candidate,
   type CoreEvent,
   type CoreState,
@@ -44,7 +45,10 @@ function Orb({ state, black }: { state: string; black?: boolean }) {
 interface Msg {
   role: "user" | "assistant" | "system";
   text: string;
+  date?: string;
 }
+
+type HistTab = "today" | "yesterday" | "earlier";
 
 interface Approval {
   id: string;
@@ -112,7 +116,14 @@ function useCoreState() {
 function Panel() {
   const { state, down, refresh } = useCoreState();
   const lang: Lang = state?.language ?? "zh";
-  const [msgs, setMsgs] = useState<Msg[]>([]);
+  const [groups, setGroups] = useState<Record<HistTab, Msg[]>>({
+    today: [],
+    yesterday: [],
+    earlier: [],
+  });
+  const [histTab, setHistTab] = useState<HistTab>("today");
+  const [view, setView] = useState<"chat" | "history">("chat");
+  const msgs = view === "history" ? groups[histTab] : groups.today;
   const [input, setInput] = useState("");
   const [status, setStatus] = useState("");
   const [busy, setBusy] = useState(false);
@@ -124,14 +135,25 @@ function Panel() {
     if (!state) return;
     api
       .history()
-      .then((h) =>
-        setMsgs(
-          h.messages.map((m) => ({
+      .then((h) => {
+        const conv = (
+          arr: { role: string; content: string; date?: string }[],
+        ): Msg[] =>
+          arr.map((m) => ({
             role: m.role === "user" ? "user" : "assistant",
             text: m.content,
-          })),
-        ),
-      )
+            date: m.date,
+          }));
+        if (h.groups) {
+          setGroups({
+            today: conv(h.groups.today ?? []),
+            yesterday: conv(h.groups.yesterday ?? []),
+            earlier: conv(h.groups.earlier ?? []),
+          });
+        } else {
+          setGroups((g) => ({ ...g, today: conv(h.messages) }));
+        }
+      })
       .catch(() => {});
     // 只在首次拿到状态时载入历史
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -180,7 +202,8 @@ function Panel() {
     const text = input.trim();
     if (!text || busy) return;
     setInput("");
-    setMsgs((m) => [...m, { role: "user", text }]);
+    setHistTab("today");
+    setGroups((g) => ({ ...g, today: [...g.today, { role: "user", text }] }));
     setBusy(true);
     setOrbState("thinking");
     setStatus(t("thinking", lang));
@@ -189,20 +212,29 @@ function Panel() {
       for (;;) {
         const rec = await api.job(job);
         if (rec.status === "done") {
-          setMsgs((m) => [...m, { role: "assistant", text: rec.answer }]);
+          setGroups((g) => ({
+            ...g,
+            today: [...g.today, { role: "assistant", text: rec.answer }],
+          }));
           break;
         }
         if (rec.status === "error") {
-          setMsgs((m) => [...m, { role: "system", text: rec.error }]);
+          setGroups((g) => ({
+            ...g,
+            today: [...g.today, { role: "system", text: rec.error }],
+          }));
           break;
         }
         await new Promise((r) => setTimeout(r, 500));
       }
     } catch (err) {
-      setMsgs((m) => [
-        ...m,
-        { role: "system", text: err instanceof Error ? err.message : String(err) },
-      ]);
+      setGroups((g) => ({
+        ...g,
+        today: [
+          ...g.today,
+          { role: "system", text: err instanceof Error ? err.message : String(err) },
+        ],
+      }));
     } finally {
       setBusy(false);
       setStatus("");
@@ -222,25 +254,63 @@ function Panel() {
       <header className="topbar" data-tauri-drag-region>
         <span className="title">{t("app_name", lang)}</span>
         <span className="topbar-actions">
+          <button onClick={() => setView(view === "history" ? "chat" : "history")}>
+            {t("chat_history", lang)}
+          </button>
           <button onClick={() => showWindow("settings")} title={t("settings", lang)}>⚙</button>
           <button onClick={hideSelf} title="Esc">×</button>
         </span>
       </header>
-      <div className="orb-wrap">
-        <Orb state={orbState} />
-      </div>
+{view === "history" && (
+        <>
+          <div className="hist-head">
+            <button onClick={() => setView("chat")}>← {t("back", lang)}</button>
+            <span>{t("chat_history", lang)}</span>
+          </div>
+      <nav className="hist-tabs">
+        {(
+          [
+            ["today", "hist_today"],
+            ["yesterday", "hist_yesterday"],
+            ["earlier", "hist_earlier"],
+          ] as [HistTab, string][]
+        ).map(([key, label]) => (
+          <button
+            key={key}
+            className={histTab === key ? "on" : ""}
+            onClick={() => setHistTab(key)}
+          >
+            {t(label, lang)}
+            {groups[key].length > 0 ? ` (${groups[key].length})` : ""}
+          </button>
+        ))}
+      </nav>
+        </>
+      )}
+      {view === "chat" && (
+        <div className="orb-wrap">
+          <Orb state={orbState} />
+        </div>
+      )}
       <div className="messages" ref={scrollRef}>
         {down && <div className="msg system">{t("service_down", lang)}</div>}
         {state && !state.has_key && (
           <div className="msg system">{t("no_key_note", lang)}</div>
         )}
+        {msgs.length === 0 && view === "history" && histTab !== "today" && (
+          <div className="msg system">{t("hist_empty", lang)}</div>
+        )}
         {msgs.map((m, i) => (
-          <div key={i} className={`msg ${m.role}`}>
-            {m.text}
+          <div key={i} style={{ display: "contents" }}>
+            {m.date && m.date !== msgs[i - 1]?.date && (
+              <div className="date-sep">{m.date}</div>
+            )}
+            <div className={`msg ${m.role}`}>{m.text}</div>
           </div>
         ))}
         {status && <div className="status">{status}</div>}
       </div>
+      {view === "chat" && (
       <footer className="composer">
         <textarea
           value={input}
@@ -260,6 +330,7 @@ function Panel() {
           {t("send", lang)}
         </button>
       </footer>
+      )}
       {approval && (
         <div className="approval-mask">
           <div className="approval">
@@ -575,7 +646,7 @@ function Settings() {
 }
 
 /* ---------------------------------------------------------- 语音圆形窗
-   纯黑圆、无文字、隐形 X（鼠标靠近才显示）；退出：点 X 或
+   纯黑圆、无文字、隐形拖动手柄+X（鼠标靠近才显示）；退出：点 X 或
    Ctrl+Alt+Space / Ctrl+Alt+V 状态机（全局快捷键由 Tauri 壳注册）。 */
 function VoiceWindow() {
   const { state } = useCoreState();
@@ -585,17 +656,37 @@ function VoiceWindow() {
   }, state !== null);
 
   const exit = async () => {
-    await api.voiceStop().catch(() => {});
+    // 先关窗再停语音：voiceStop 慢/挂时不挡退出
+    void api.voiceStop().catch(() => {});
     await hideSelf();
     await showWindow("main");
   };
 
   return (
-    <div className="voice-circle" data-tauri-drag-region>
+    <div className="voice-circle">
       <Orb state={orbState === "off" ? "idle" : orbState} black />
-      <button className="voice-x" onClick={exit} aria-label="exit">
-        ×
-      </button>
+      <div className="voice-controls">
+        <button
+          className="voice-btn voice-drag"
+          aria-label="drag"
+          title="drag"
+          onMouseDown={(e) => {
+            e.preventDefault();
+            void startDragSelf();
+          }}
+        >
+          <svg width="14" height="18" viewBox="0 0 14 18" aria-hidden="true">
+            {[3, 9, 15].map((cy) =>
+              [4, 10].map((cx) => (
+                <circle key={`${cx}-${cy}`} cx={cx} cy={cy} r="1.7" fill="currentColor" />
+              )),
+            )}
+          </svg>
+        </button>
+        <button className="voice-btn voice-x" onClick={exit} aria-label="exit">
+          ×
+        </button>
+      </div>
     </div>
   );
 }

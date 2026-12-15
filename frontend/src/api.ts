@@ -1,6 +1,7 @@
 // 本地服务桥客户端：Tauri 壳拉起 Rust 脑子服务并经 service_info
 // 命令转交 {port, token}；浏览器单独调试时用 ?port=&token= 参数。
 import { invoke } from "@tauri-apps/api/core";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 
 export interface CoreState {
   provider_label: string;
@@ -88,7 +89,13 @@ async function call<T>(method: string, path: string, body?: unknown): Promise<T>
 export const api = {
   state: () => call<CoreState>("GET", "/state"),
   history: () =>
-    call<{ messages: { role: string; content: string }[] }>("GET", "/history"),
+    call<{
+      messages: { role: string; content: string }[];
+      groups?: Record<
+        "today" | "yesterday" | "earlier",
+        { role: string; content: string; ts?: string; date?: string }[]
+      >;
+    }>("GET", "/history"),
   events: (since: number) =>
     call<{ events: CoreEvent[]; seq: number }>("GET", `/events?since=${since}`),
   chat: (text: string) => call<{ job: string }>("POST", "/chat", { text }),
@@ -164,6 +171,15 @@ export async function showWindow(label: string): Promise<void> {
     await invoke("show_window", { label });
   } catch {
     location.hash = label === "main" ? "#/" : `#/${label}`;
+  }
+}
+
+/** 语音窗拖动手柄：按住拖动整个窗口（拖球本身仍转球）。 */
+export async function startDragSelf(): Promise<void> {
+  try {
+    await getCurrentWindow().startDragging();
+  } catch {
+    /* 浏览器调试无窗口可拖 */
   }
 }
 

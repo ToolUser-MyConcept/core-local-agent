@@ -377,6 +377,82 @@ fn quit_app(app: AppHandle, state: State<ShellState>) {
     app.exit(0);
 }
 
+/// global-shortcut 插件在 Windows 上建的 global_hotkey_app 消息窗
+/// 本应隐藏，实测会以 1280x735 黑矩形显形（2026-12-15 用户截图）。
+/// 启动后找到本进程该类窗口并隐藏，热键消息循环不受影响。
+#[cfg(windows)]
+fn hide_global_hotkey_window() {
+    use std::os::raw::{c_int, c_void};
+    type Hwnd = *mut c_void;
+    extern "system" {
+        fn EnumWindows(cb: extern "system" fn(Hwnd, isize) -> c_int, l: isize) -> c_int;
+        fn GetWindowThreadProcessId(h: Hwnd, pid: *mut u32) -> u32;
+        fn GetClassNameW(h: Hwnd, buf: *mut u16, max: c_int) -> c_int;
+        fn ShowWindow(h: Hwnd, cmd: c_int) -> c_int;
+    }
+    extern "system" fn cb(h: Hwnd, _l: isize) -> c_int {
+        unsafe {
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(h, &mut pid);
+            if pid == std::process::id() {
+                let mut buf = [0u16; 128];
+                let n = GetClassNameW(h, buf.as_mut_ptr(), buf.len() as c_int);
+                if n > 0 {
+                    let class = String::from_utf16_lossy(&buf[..n as usize]);
+                    if class == "global_hotkey_app" {
+                        ShowWindow(h, 0); // SW_HIDE
+                    }
+                }
+            }
+        }
+        1
+    }
+    unsafe { EnumWindows(cb, 0) };
+}
+#[cfg(not(windows))]
+fn hide_global_hotkey_window() {}
+
+/// 语音圆窗位置记忆：拖动松开后位置落盘，重启恢复（~/.wbagent/voice_window_position.json）。
+fn voice_pos_path() -> PathBuf {
+    home_dir().join(".wbagent").join("voice_window_position.json")
+}
+
+fn save_voice_position(pos: tauri::PhysicalPosition<i32>) {
+    let path = voice_pos_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(
+        path,
+        serde_json::json!({"x": pos.x, "y": pos.y}).to_string(),
+    );
+}
+
+fn restore_voice_position(app: &AppHandle) {
+    let Ok(text) = std::fs::read_to_string(voice_pos_path()) else { return };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { return };
+    let (Some(x), Some(y)) = (v["x"].as_i64(), v["y"].as_i64()) else { return };
+    let Some(win) = app.get_webview_window("voice") else { return };
+    // 保存位置须与任一显示器相交，否则（换屏/拔屏）不恢复，避免窗丢到屏外
+    let size = win.outer_size().unwrap_or(tauri::PhysicalSize::new(234, 234));
+    let on_screen = win
+        .available_monitors()
+        .map(|mons| {
+            mons.iter().any(|m| {
+                let mp = m.position();
+                let ms = m.size();
+                x < (mp.x as i64 + ms.width as i64)
+                    && x + size.width as i64 > mp.x as i64
+                    && y < (mp.y as i64 + ms.height as i64)
+                    && y + size.height as i64 > mp.y as i64
+            })
+        })
+        .unwrap_or(false);
+    if on_screen {
+        let _ = win.set_position(tauri::PhysicalPosition::new(x as i32, y as i32));
+    }
+}
+
 /// 面板固定右下角（与 v1 一致：宽约 1/4 屏、高 80% 在配置尺寸上近似）。
 fn dock_panel(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
@@ -568,6 +644,12 @@ pub fn run() {
                 api.prevent_close();
                 let _ = window.hide();
             }
+            // 语音圆窗拖动后记住位置
+            if window.label() == "voice" {
+                if let WindowEvent::Moved(pos) = event {
+                    save_voice_position(*pos);
+                }
+            }
         })
         .setup(move |app| {
             let handle = app.handle().clone();
@@ -610,7 +692,15 @@ pub fn run() {
             );
             let _ = handle.global_shortcut().register(space_key);
             let _ = handle.global_shortcut().register(v_key);
+            hide_global_hotkey_window();
+            std::thread::spawn(|| {
+                for _ in 0..5 {
+                    std::thread::sleep(Duration::from_millis(600));
+                    hide_global_hotkey_window();
+                }
+            });
             dock_panel(&handle);
+            restore_voice_position(&handle);
             Ok(())
         })
         .build(tauri::generate_context!())

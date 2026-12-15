@@ -75,6 +75,13 @@ const STRINGS: Record<string, Record<Lang, string>> = {
   thinking: { zh: "思考中…", en: "Thinking…" },
   voice: { zh: "语音通话", en: "Voice call" },
   history: { zh: "历史", en: "History" },
+  chat_history: { zh: "聊天记录", en: "Chat history" },
+  back: { zh: "返回", en: "Back" },
+  hist_today: { zh: "今日", en: "Today" },
+  hist_yesterday: { zh: "昨日", en: "Yesterday" },
+  hist_earlier: { zh: "两天之前", en: "Earlier" },
+  hist_empty: { zh: "这一天没有对话记录", en: "No conversations on this day" },
+  hist_readonly: { zh: "历史记录只读，切回「今日」继续对话", en: "History is read-only — switch to Today to chat" },
   service_down: {
     zh: "本地服务未连接：请确认 Core 本地服务已启动（Tauri 壳会自动拉起）",
     en: "Local service unreachable: make sure the Core local service is running (the Tauri shell starts it)",
