@@ -332,9 +332,14 @@ def make_handler(service, token):
             self.send_response(code)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
-            # 前端在 Tauri webview（tauri://localhost）跨源调用本机服务
-            self.send_header("Access-Control-Allow-Origin",
-                             "http://tauri.localhost")
+            # 前端在 Tauri webview（tauri://localhost）跨源调用本机服务；
+            # 开发期 vite 在 localhost:5173，一并放行（令牌仍是准入门槛）
+            origin = self.headers.get("Origin", "")
+            if origin not in ("http://tauri.localhost",
+                              "http://localhost:5173",
+                              "http://127.0.0.1:5173"):
+                origin = "http://tauri.localhost"
+            self.send_header("Access-Control-Allow-Origin", origin)
             self.send_header("Access-Control-Allow-Headers",
                              "Content-Type, X-Core-Token")
             self.send_header("Access-Control-Allow-Methods",
