@@ -1,10 +1,13 @@
 //! Core v2 Rust 核心：权限三档、硬拦截、审批、任务调度、看门狗、
 //! 审计日志（第二阶段）+ 执行引擎与开机自启（第三阶段）+
 //! 纯逻辑脑子（换脑子第一阶段：模型/对话/工具/记忆/MCP/搜索/换 key）。
-//! Python 只留语音与接管桥；文件/命令/截图/输入统一经
-//! Rust 执行引擎，PowerShell 只作受控通道。
+//! 语音/接管/活动钩子已全迁 Rust（2026-12-16），Python 退役；
+//! 文件/命令/截图/输入统一经 Rust 执行引擎，PowerShell 只作受控通道。
 
+pub mod activity;
 pub mod audit;
+pub mod computer;
+pub mod voice;
 pub mod brain;
 pub mod autostart;
 pub mod exec;

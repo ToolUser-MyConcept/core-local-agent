@@ -34,3 +34,17 @@ custom-protocol = ["tauri/custom-protocol"]
 [target.'cfg(windows)'.dependencies]
 webview2-com = "0.39"
 windows-core = "0.62"
+
+# 语音通话模式（core/voice.rs，仅 Windows；非 Windows 降级不拉取）：
+# - sherpa-onnx：SenseVoice 离线识别 + Silero VAD + Matcha TTS。
+#   默认 static 特性，构建脚本自动下载匹配的预编译静态库
+#   （首次 Windows 构建需联网，或预设 SHERPA_ONNX_LIB_DIR）。
+# - cpal：WASAPI 录音/播放。
+# - tungstenite：edge-tts websocket 直连；native-tls 走 Windows
+#   SChannel，不 vendored OpenSSL。
+# - symphonia：edge-tts 返回 mp3 的纯 Rust 解码（只开 mp3；
+#   未用 minimp3，其文档自陈多处 memory unsoundness）。
+sherpa-onnx = "2.0.4"
+cpal = "0.18"
+tungstenite = { version = "0.30", features = ["native-tls"] }
+symphonia = { version = "0.6", default-features = false, features = ["mp3", "opt-simd"] }

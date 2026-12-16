@@ -85,11 +85,8 @@
       "icons/icon.ico"
     ],
     "resources": {
-      "../code/agent": "code/agent",
-      "../code/perception": "code/perception",
       "../Core/soul": "Core/soul",
-      "../tools/mcp/manifest.json": "tools/mcp/manifest.json",
-      "../requirements.txt": "requirements.txt"
+      "../tools/mcp/manifest.json": "tools/mcp/manifest.json"
     },
     "windows": {
       "nsis": {

@@ -14,12 +14,14 @@ pub mod tools;
 pub mod web;
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use serde_json::{json, Map, Value};
 
+use super::computer;
 use super::exec::ExecEngine;
+use super::voice::{VoiceCallbacks, VoiceEngine};
 use super::gate::Gate;
 use super::policy;
 use super::scheduler::Scheduler;
@@ -50,12 +52,6 @@ fn permission_text(mode: &str) -> &'static str {
 
 const DISTILL_PROMPT: &str = "你是记忆整理员。下面是用户上次开机和管家的对话记录与活动概览。\n提炼成 JSON，只输出 JSON，不要解释：\n{\"items\": [{\"category\": \"工作类/游戏类/用户兴趣类/日常类/其他 之一\",\n            \"file\": \"profile.md 或 projects.md 或 machine.md 或 daily\",\n            \"text\": \"一条有明确证据的事实或进展，一句话\"}]}\n分类：工作类=学习/工作/项目进展与卡点；游戏类=游戏相关；用户兴趣类=长期偏好与兴趣；\n日常类=日常事务与生活安排；其他=以上都不贴合。\n规则（严格）：\n- 最多 8 条，按类别分点；没有证据的类别不要硬凑，宁缺毋滥，没有就给空数组。\n- 只记记录里明确出现的内容，不猜测、不补全；地点、天气、时间、人物以记录原文为准，\n  记录没写就不要写，绝不脑补（例如没写城市就不要写任何城市名）。\n- 活动概览只有应用与窗口标题时，只能概括到该证据能支撑的程度，不推断具体做了什么。\n- 长期偏好/习惯进 profile.md，项目状态进 projects.md，电脑与工具配置进 machine.md，\n  当日小结类进 daily。";
 
-#[derive(Clone)]
-pub struct VoiceBridge {
-    pub port: u16,
-    pub token: String,
-}
-
 struct Job {
     status: String,
     answer: String,
@@ -85,7 +81,8 @@ pub struct BrainService {
     scheduler: Arc<Scheduler>,
     mcp: McpClient,
     inner: Mutex<Inner>,
-    voice: Mutex<Option<VoiceBridge>>,
+    voice_engine: Mutex<Option<Arc<VoiceEngine>>>,
+    self_weak: Mutex<Option<Weak<BrainService>>>,
     suggest: Mutex<SuggestInner>,
 }
 
@@ -97,7 +94,7 @@ impl BrainService {
         scheduler: Arc<Scheduler>,
     ) -> Arc<Self> {
         let suggest = load_suggestions(&paths);
-        Arc::new(BrainService {
+        let svc = Arc::new(BrainService {
             paths,
             gate,
             exec,
@@ -110,17 +107,65 @@ impl BrainService {
                 event_seq: 0,
                 voice_state: "off".into(),
             }),
-            voice: Mutex::new(None),
+            voice_engine: Mutex::new(None),
+            self_weak: Mutex::new(None),
             suggest: Mutex::new(suggest),
-        })
+        });
+        *svc.self_weak.lock().unwrap() = Some(Arc::downgrade(&svc));
+        svc
     }
 
-    pub fn set_voice_bridge(&self, bridge: Option<VoiceBridge>) {
-        *self.voice.lock().unwrap() = bridge;
+    fn voice_engine(self: &Arc<Self>) -> Arc<VoiceEngine> {
+        if let Some(e) = self.voice_engine.lock().unwrap().as_ref() {
+            return e.clone();
+        }
+        let weak = self.self_weak.lock().unwrap().clone()
+            .unwrap_or_else(|| Arc::downgrade(self));
+        let w_state = weak.clone();
+        let w_err = weak.clone();
+        let callbacks = VoiceCallbacks {
+            on_utterance: Arc::new(move |text: String| {
+                if let Some(svc) = weak.upgrade() {
+                    svc.on_voice_utterance(text);
+                }
+            }),
+            on_state: Arc::new(move |state: &str| {
+                if let Some(svc) = w_state.upgrade() {
+                    svc.inner.lock().unwrap().voice_state = state.to_string();
+                    svc.emit("voice_state", json!({"state": state}));
+                }
+            }),
+            on_level: Arc::new(|_level: f32| {}),
+            on_error: Arc::new(move |msg: String| {
+                if let Some(svc) = w_err.upgrade() {
+                    svc.emit("voice_error", json!({"error": store::truncate_chars(&msg, 300)}));
+                }
+            }),
+        };
+        let engine = VoiceEngine::new(
+            super::voice::resolve_model_dir(Some(&self.paths.repo_root)),
+            callbacks,
+        );
+        *self.voice_engine.lock().unwrap() = Some(engine.clone());
+        engine
     }
 
-    fn voice_bridge(&self) -> Option<VoiceBridge> {
-        self.voice.lock().unwrap().clone()
+    fn on_voice_utterance(self: &Arc<Self>, text: String) {
+        self.emit("voice_utterance",
+            json!({"text": store::truncate_chars(&text, 500)}));
+        let svc = self.clone();
+        std::thread::spawn(move || {
+            let engine = svc.voice_engine();
+            engine.set_thinking(true);
+            let answer = match svc.ask("voice", &text, true) {
+                Ok(a) => a,
+                Err(e) => format!("抱歉，刚才没处理好。{e}"),
+            };
+            engine.set_thinking(false);
+            if engine.is_active() {
+                engine.speak(&answer);
+            }
+        });
     }
 
     fn emit(&self, type_: &str, fields: Value) {
@@ -264,42 +309,22 @@ impl BrainService {
     }
 
     fn computer_fn(&self) -> Option<ComputerFn> {
-        let bridge = self.voice_bridge()?;
+        let cfg = Value::Object(self.cfg());
+        let approvals = self.gate.approvals.clone();
         Some(Arc::new(move |name: &str, args: &Value| -> String {
-            let (path, timeout) = if name == "look_at_screen" {
-                ("/internal/computer/look", 240)
-            } else {
-                ("/internal/computer/takeover", 1500)
+            let approve = |msg: &str| -> bool {
+                let (title, detail) = match msg.split_once('\n') {
+                    Some((t, d)) => (t.to_string(), d.to_string()),
+                    None => (msg.to_string(), String::new()),
+                };
+                approvals.wait_decision(&title, &detail, Duration::from_secs(300))
             };
-            let body = serde_json::to_vec(args).unwrap_or_default();
-            let headers = vec![
-                ("Content-Type".to_string(), "application/json".to_string()),
-                ("X-Core-Token".to_string(), bridge.token.clone()),
-            ];
-            let url = format!("http://127.0.0.1:{}{path}", bridge.port);
-            match llm::http_request(
-                "POST",
-                &url,
-                &headers,
-                Some(&body),
-                timeout,
-                Some(false),
-                1024 * 1024,
-            ) {
-                Ok(res) => {
-                    let data: Value =
-                        serde_json::from_slice(&res.body).unwrap_or_else(|_| json!({}));
-                    data["result"]
-                        .as_str()
-                        .map(|s| s.to_string())
-                        .unwrap_or_else(|| {
-                            data["error"]
-                                .as_str()
-                                .unwrap_or("看屏幕/接管服务无响应")
-                                .to_string()
-                        })
-                }
-                Err(e) => format!("看屏幕/接管服务不可达: {e}"),
+            if name == "look_at_screen" {
+                computer::look_at_screen(
+                    args["question"].as_str().unwrap_or(""), &cfg, Some(&approve))
+            } else {
+                computer::take_over(
+                    args["task"].as_str().unwrap_or(""), &cfg, Some(&approve))
             }
         }))
     }
@@ -722,61 +747,17 @@ impl BrainService {
         Ok(json!({"ok": true, "state": self.public_state()}))
     }
 
-    // ------------------------------------------------------------ 语音桥
-    fn voice_proxy(&self, start: bool, body: &Value) -> Value {
-        let path = if start { "/voice/start" } else { "/voice/stop" };
-        match self.voice_bridge() {
-            Some(bridge) => {
-                let headers = vec![
-                    ("Content-Type".to_string(), "application/json".to_string()),
-                    ("X-Core-Token".to_string(), bridge.token.clone()),
-                ];
-                let url = format!("http://127.0.0.1:{}{path}", bridge.port);
-                // 来源白名单透传给 Python 桥落日志（hotkey/frontend/api）
-                let source = match body["source"].as_str() {
-                    Some(s @ ("hotkey" | "frontend" | "api")) => s,
-                    _ => "unknown",
-                };
-                let payload = json!({"source": source}).to_string();
-                match llm::http_request(
-                    "POST",
-                    &url,
-                    &headers,
-                    Some(payload.as_bytes()),
-                    15,
-                    Some(false),
-                    256 * 1024,
-                ) {
-                    Ok(res) => {
-                        let data: Value = serde_json::from_slice(&res.body)
-                            .unwrap_or_else(|_| json!({}));
-                        if let Some(state) = data["voice_state"].as_str() {
-                            self.inner.lock().unwrap().voice_state = state.to_string();
-                        }
-                    }
-                    Err(e) => {
-                        if start {
-                            self.emit(
-                                "voice_error",
-                                json!({"error": format!("语音服务不可达: {e}")}),
-                            );
-                        }
-                        if !start {
-                            self.inner.lock().unwrap().voice_state = "off".into();
-                        }
-                    }
-                }
+    // ------------------------------------------------------------ 语音（Rust 引擎直连）
+    fn voice_proxy(self: &Arc<Self>, start: bool, _body: &Value) -> Value {
+        let engine = self.voice_engine();
+        if start {
+            if let Err(e) = engine.start() {
+                self.emit("voice_error", json!({"error": e}));
+                self.inner.lock().unwrap().voice_state = "off".into();
             }
-            None => {
-                if start {
-                    self.emit(
-                        "voice_error",
-                        json!({"error": "语音服务未就绪"}),
-                    );
-                } else {
-                    self.inner.lock().unwrap().voice_state = "off".into();
-                }
-            }
+        } else {
+            engine.stop();
+            self.inner.lock().unwrap().voice_state = "off".into();
         }
         self.public_state()
     }

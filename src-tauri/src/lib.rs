@@ -1,27 +1,24 @@
-//! Core v2 壳：Tauri 窗口 + 全局快捷键 + Rust 核心/脑子 + Python 语音桥。
+//! Core v2 壳：Tauri 窗口 + 全局快捷键 + Rust 核心/脑子/语音/接管/活动钩子。
 //!
 //! 架构（换脑子第一阶段后）：React 界面 ──localhost HTTP(随机端口+令牌)──>
 //! Rust 核心服务（门控/执行/脑子同端口）：模型/对话/工具/记忆/MCP/
-//! 搜索/换 key 全在 Rust；Python 服务只留语音与接管桥，语音转写
-//! 委托回 Rust 脑子问答。接口面与旧 Python 服务一致，前端零改动。
+//! 搜索/换 key/语音/接管/活动采集全在 Rust，Python 已退役。
+//! 接口面与旧 Python 服务一致，前端零改动。
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 mod core;
 use core::audit::AuditLog;
-use core::brain::{BrainService, VoiceBridge};
+use core::brain::BrainService;
 use core::gate::{ApprovalRegistry, Gate, PendingApproval};
 use core::policy::Roots;
 use core::scheduler::Scheduler;
-use core::watchdog::{WatchAction, Watchdog};
 
 use rand::distributions::Alphanumeric;
 use rand::Rng;
@@ -41,10 +38,7 @@ struct ServiceInfo {
 struct ShellState {
     /// 前端 service_info：Rust 脑子/门控服务（同端口）
     info: Mutex<Option<ServiceInfo>>,
-    /// Python 语音/接管桥服务
-    voice: Mutex<Option<ServiceInfo>>,
     brain: Mutex<Option<Arc<BrainService>>>,
-    child: Mutex<Option<Child>>,
     gate: Mutex<Option<ServiceInfo>>,
     approvals: Mutex<Option<Arc<ApprovalRegistry>>>,
     exiting: AtomicBool,
@@ -77,89 +71,11 @@ fn repo_root() -> Option<PathBuf> {
         candidates.push(cwd);
     }
     candidates.into_iter().find(|root| {
-        root.join("code").join("agent").join("service.py").is_file()
+        root.join("Core").is_dir() || root.join("models").join("voice").is_dir()
     })
 }
 
-fn python_exe() -> String {
-    if let Ok(p) = std::env::var("CORE_PYTHON") {
-        return p;
-    }
-    if cfg!(windows) {
-        // pythonw 无黑框；找不到时回退 python
-        "pythonw".to_string()
-    } else {
-        "python3".to_string()
-    }
-}
-
-/// 拉起 Python 语音/接管桥服务，读其就绪行拿到随机端口；令牌由本壳生成注入。
-/// CORE_BRAIN_URL/TOKEN 指向 Rust 脑子：语音转写委托脑子问答、状态回推。
-fn spawn_service(gate: Option<&ServiceInfo>) -> Result<(ServiceInfo, Child), String> {
-    let root = repo_root().ok_or("找不到 code/agent/service.py（设 CORE_HOME）")?;
-    let token: String = rand::thread_rng()
-        .sample_iter(&Alphanumeric)
-        .take(40)
-        .map(char::from)
-        .collect();
-    let mut cmd = Command::new(python_exe());
-    cmd.arg(root.join("code").join("agent").join("service.py"))
-        .arg("--port")
-        .arg("0")
-        .env("CORE_SERVICE_TOKEN", &token)
-        .env("CORE_HOME", &root)
-        .env(
-            "CORE_GATE_URL",
-            gate.map(|g| format!("http://127.0.0.1:{}", g.port))
-                .unwrap_or_default(),
-        )
-        .env(
-            "CORE_GATE_TOKEN",
-            gate.map(|g| g.token.clone()).unwrap_or_default(),
-        )
-        .env(
-            "CORE_BRAIN_URL",
-            gate.map(|g| format!("http://127.0.0.1:{}", g.port))
-                .unwrap_or_default(),
-        )
-        .env(
-            "CORE_BRAIN_TOKEN",
-            gate.map(|g| g.token.clone()).unwrap_or_default(),
-        )
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    let mut child = cmd.spawn().map_err(|e| format!("启动 Python 语音桥失败: {e}"))?;
-    let stdout = child.stdout.take().ok_or("服务无 stdout")?;
-    let (tx, rx) = mpsc::channel::<String>();
-    std::thread::spawn(move || {
-        let mut lines = BufReader::new(stdout).lines();
-        if let Some(Ok(line)) = lines.next() {
-            let _ = tx.send(line);
-        }
-        // 继续排空，避免服务写 stdout 时阻塞
-        for _ in lines {}
-    });
-    let line = rx
-        .recv_timeout(Duration::from_secs(20))
-        .map_err(|_| "Python 语音桥 20 秒未就绪".to_string())?;
-    let json = line
-        .strip_prefix("CORE_SERVICE_READY ")
-        .ok_or_else(|| format!("服务就绪行异常: {line}"))?;
-    let value: serde_json::Value =
-        serde_json::from_str(json).map_err(|e| format!("就绪行解析失败: {e}"))?;
-    let port = value["port"]
-        .as_u64()
-        .ok_or("就绪行缺 port")? as u16;
-    Ok((ServiceInfo { port, token }, child))
-}
-
-/// 给 Rust 脑子服务发一个简单 POST（语音开关经脑子代理到 Python 桥）。
+/// 给 Rust 脑子服务发一个简单 POST（语音开关经脑子直连 Rust 语音引擎）。
 /// body 带 source=hotkey：语音启停来源落 voice.log，误触发可追溯。
 fn service_post(info: &ServiceInfo, path: &str) {
     if let Ok(mut stream) = TcpStream::connect(("127.0.0.1", info.port)) {
@@ -545,10 +461,6 @@ fn autostart_set(on: bool) -> Result<bool, String> {
 #[tauri::command]
 fn quit_app(app: AppHandle, state: State<ShellState>) {
     state.exiting.store(true, Ordering::SeqCst);
-    if let Some(mut child) = state.child.lock().unwrap().take() {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
     app.exit(0);
 }
 
@@ -701,72 +613,6 @@ fn start_core_gate() -> Option<(ServiceInfo, Arc<ApprovalRegistry>, Arc<BrainSer
     }
 }
 
-/// 看门狗线程：盯 Python 语音桥子进程与心跳文件，崩溃/假死自动拉起，
-/// 用户主动退出（exiting 标记或 user_exit.flag）不拉起。
-fn spawn_watchdog(app: AppHandle, gate_info: Option<ServiceInfo>) {
-    std::thread::spawn(move || {
-        let mut wd = Watchdog::new();
-        wd.note_launched(Instant::now());
-        let heartbeat = home_dir().join(".wbagent").join("service_heartbeat.json");
-        // 注意：不用 v1 的 user_exit.flag——那是旧版退出标记，
-        // v2 主动退出走 exiting 原子标记，避免停 v1 时误挡看门狗。
-        loop {
-            std::thread::sleep(Duration::from_secs(2));
-            let state = app.state::<ShellState>();
-            if state.exiting.load(Ordering::SeqCst) {
-                return;
-            }
-            let (alive, _) = {
-                let mut child_guard = state.child.lock().unwrap();
-                match child_guard.as_mut() {
-                    Some(child) => match child.try_wait() {
-                        Ok(Some(_)) => (false, ()),
-                        Ok(None) => (true, ()),
-                        Err(_) => (false, ()),
-                    },
-                    None => (false, ()),
-                }
-            };
-            let heartbeat_age = std::fs::metadata(&heartbeat)
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|t| t.elapsed().ok());
-            let user_exit = false;
-            match wd.tick(Instant::now(), alive, heartbeat_age, user_exit) {
-                WatchAction::None | WatchAction::Backoff => {}
-                action => {
-                    if action == WatchAction::KillAndRelaunch {
-                        if let Some(mut child) =
-                            state.child.lock().unwrap().take()
-                        {
-                            let _ = child.kill();
-                            let _ = child.wait();
-                        }
-                    }
-                    eprintln!("[core] 看门狗拉起 Python 语音桥: {action:?}");
-                    match spawn_service(gate_info.as_ref()) {
-                        Ok((info, child)) => {
-                            if let Some(brain) =
-                                state.brain.lock().unwrap().as_ref()
-                            {
-                                brain.set_voice_bridge(Some(VoiceBridge {
-                                    port: info.port,
-                                    token: info.token.clone(),
-                                }));
-                            }
-                            *state.voice.lock().unwrap() = Some(info);
-                            *state.child.lock().unwrap() = Some(child);
-                            wd.note_launched(Instant::now());
-                        }
-                        Err(e) => eprintln!("[core] 看门狗拉起失败: {e}"),
-                    }
-                }
-            }
-        }
-    });
-}
-
-
 /// 审批请求窗看守：有待审批且面板没露面（收起/语音圆窗）时唤出
 /// 独立请求窗；审批清零后收起。面板可见时用面板内弹窗，不重复弹。
 fn spawn_approval_watcher(app: AppHandle, approvals: Arc<ApprovalRegistry>) {
@@ -802,6 +648,35 @@ pub fn run() {
             Ok(state) => println!("autostart={state}"),
             Err(e) => eprintln!("autostart error: {e}"),
         }
+        return;
+    }
+    // 语音真机自检（用户放行后用）：--voice-test "要说的话" [聆听秒数]
+    // 开麦聆听指定秒数（转写打印）后朗读文本；不碰系统音量。
+    if let Some(pos) = args.iter().position(|a| a == "--voice-test") {
+        let text = args.get(pos + 1).cloned()
+            .unwrap_or_else(|| "你好，我是主机智能体，语音测试。".into());
+        let listen_secs: u64 = args.get(pos + 2)
+            .and_then(|s| s.parse().ok()).unwrap_or(0);
+        let root = repo_root().unwrap_or_else(|| PathBuf::from("."));
+        let engine = core::voice::VoiceEngine::new(
+            core::voice::resolve_model_dir(Some(&root)),
+            core::voice::VoiceCallbacks {
+                on_utterance: Arc::new(|t: String| println!("utterance={t}")),
+                on_state: Arc::new(|s: &str| println!("voice_state={s}")),
+                on_level: Arc::new(|_| {}),
+                on_error: Arc::new(|e: String| eprintln!("voice_error={e}")),
+            },
+        );
+        match engine.start() {
+            Ok(()) => println!("voice_start=ok device={}", engine.device_name()),
+            Err(e) => { eprintln!("voice_start=err {e}"); return; }
+        }
+        if listen_secs > 0 {
+            std::thread::sleep(Duration::from_secs(listen_secs));
+        }
+        let done = engine.speak(&text);
+        println!("voice_speak_done={done}");
+        engine.stop();
         return;
     }
     // 状态机：Space 面板侧、V 语音侧（见 next_state）；Ctrl+Alt+C 已移除
@@ -856,7 +731,7 @@ pub fn run() {
         .setup(move |app| {
             let handle = app.handle().clone();
             // Rust 核心（门控+执行+脑子）先行；前端 service_info 指向它。
-            // Python 只作语音/接管桥，经环境变量接入脑子与门控。
+            // 语音/接管/活动钩子全在 Rust 进程内，Python 已退役。
             let (gate_info, approvals, brain) = match start_core_gate() {
                 Some((gi, ap, br)) => (Some(gi), Some(ap), Some(br)),
                 None => (None, None, None),
@@ -872,21 +747,20 @@ pub fn run() {
             }
             *handle.state::<ShellState>().approvals.lock().unwrap() = approvals;
             *handle.state::<ShellState>().brain.lock().unwrap() = brain;
-            match spawn_service(gate_info.as_ref()) {
-                Ok((info, child)) => {
-                    let state = handle.state::<ShellState>();
-                    if let Some(brain) = state.brain.lock().unwrap().as_ref() {
-                        brain.set_voice_bridge(Some(VoiceBridge {
-                            port: info.port,
-                            token: info.token.clone(),
-                        }));
-                    }
-                    *state.voice.lock().unwrap() = Some(info);
-                    *state.child.lock().unwrap() = Some(child);
-                }
-                Err(e) => eprintln!("[core] {e}"),
+            // 活动钩子（Rust 版 focus_hook）：进程内线程，单实例互斥
+            // 与旧 Python 钩子同名，交接期不会双记。
+            {
+                let cfg = core::brain::store::load_config(
+                    &core::brain::store::Paths::new(
+                        home_dir(),
+                        repo_root().unwrap_or_else(|| PathBuf::from(".")),
+                    ),
+                );
+                let keep = core::brain::store::cfg_i64(
+                    &cfg, "activity_retention_days", 7);
+                core::activity::spawn_activity_hook_with_keep_days(
+                    home_dir().join(".wbagent").join("perception"), keep);
             }
-            spawn_watchdog(handle.clone(), gate_info);
             spawn_webview_reclaimer(handle.clone());
             spawn_shortcut_guard(handle.clone());
             hide_global_hotkey_window();
@@ -906,10 +780,6 @@ pub fn run() {
         if let tauri::RunEvent::Exit = event {
             let state = app.state::<ShellState>();
             state.exiting.store(true, Ordering::SeqCst);
-            if let Some(mut child) = state.child.lock().unwrap().take() {
-                let _ = child.kill();
-                let _ = child.wait();
-            };
         }
     });
 }
