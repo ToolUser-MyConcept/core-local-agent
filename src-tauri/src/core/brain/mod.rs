@@ -42,6 +42,83 @@ const SYSTEM_PROMPT: &str = "你是「主机智能体」（Core — Local Agent�
 
 const VOICE_PROMPT: &str = "\n\n## 语音通话模式（本次是语音对话，回答会被读出来）\n像真人打电话一样说话：\n1. 短句、口语，一次只说一件事；一般 1-3 句说完，最多不超过 5 句。\n2. 谨慎选择长篇大论：不列清单、不分点、不念网址和文件路径、不说 markdown 符号。\n3. 内容确实需要展开时，先用一句话给结论，再问一句「要我展开说吗」，等用户点头。\n4. 数字和专有名词说得口语化一点；听不清或不确定时直接反问一句，别猜。\n5. 需要动手做事照常调用工具，做完用一句话汇报结果。\n6. 联网搜索很慢，语音时能不搜就不搜：常识、闲聊、能直接答的直接答；只有天气、新闻、价格等实时信息，或确实不确定的事实，才用 web_search，且只搜一次、拿到就答。\n";
 
+
+/// 复杂问题垫话（2026-12-16 用户定）：开头语气词增加活人感，
+/// 与模型生成并行争取时间；简单问题不加，免得敷衍。
+const FILLERS: &[&str] = &[
+    "嗯，让我想想。",
+    "让我捋一下思路。",
+    "呃，等我思考一下。",
+    "嗯，这个我琢磨一下。",
+    "稍等，我想想怎么说。",
+];
+
+fn is_complex_question(text: &str) -> bool {
+    let t = text.trim();
+    let n = t.chars().count();
+    if n >= 28 {
+        return true;
+    }
+    const KEYS: &[&str] = &[
+        "为什么", "怎么", "如何", "分析", "比较", "区别", "计划", "方案",
+        "解释", "评价", "建议", "总结", "帮我写", "怎么办", "哪个好",
+        "值不值得", "优缺点", "原理", "原因",
+    ];
+    if KEYS.iter().any(|k| t.contains(k)) {
+        return true;
+    }
+    // 多分句长句也算复杂
+    n >= 18 && t.matches(['，', ',']).count() >= 2
+}
+
+fn pick_filler(seed: u64) -> &'static str {
+    FILLERS[(seed % FILLERS.len() as u64) as usize]
+}
+
+/// 流式分句：从缓冲里切出完整句子。句末标点切；超长无句号时
+/// 在靠后的逗号/顿号/冒号处切，避免整段等完才开口。
+/// flush=true 时把剩余全部切出（轮次结束/工具调用前）。
+fn take_sentences(buf: &mut String, flush: bool) -> Vec<String> {
+    let mut out = Vec::new();
+    loop {
+        let chars: Vec<(usize, char)> = buf.char_indices().collect();
+        if chars.is_empty() {
+            break;
+        }
+        let mut cut: Option<usize> = None; // 字节下标（切点之后）
+        for (i, (byte, ch)) in chars.iter().enumerate() {
+            if matches!(ch, '。' | '！' | '？' | '!' | '?' | '；' | ';' | '\n') && i >= 1 {
+                cut = Some(byte + ch.len_utf8());
+                break;
+            }
+        }
+        if cut.is_none() && chars.len() >= 48 {
+            // 长句：在 24 字之后的最后一个软标点处切
+            for (i, (byte, ch)) in chars.iter().enumerate().rev() {
+                if i >= 24 && matches!(ch, '，' | ',' | '、' | '：' | ':') {
+                    cut = Some(byte + ch.len_utf8());
+                    break;
+                }
+            }
+        }
+        match cut {
+            Some(end) => {
+                let sentence: String = buf.drain(..end).collect();
+                let sentence = sentence.trim().to_string();
+                if !sentence.is_empty() {
+                    out.push(sentence);
+                }
+            }
+            None => break,
+        }
+    }
+    if flush && !buf.trim().is_empty() {
+        out.push(buf.trim().to_string());
+        buf.clear();
+    }
+    out
+}
+
 fn permission_text(mode: &str) -> &'static str {
     match mode {
         "full" => "- 你有完全权限：可以跑命令、写文件、调 MCP 工具，无需审批，直接动手。\n- 系统级操作（改注册表/系统设置、关机、删系统目录）会被硬拦截，不要尝试。\n- 动手前想清楚，改动尽量小；所有操作都有日志。\n- 你还能接管电脑（take_over_computer 看屏幕+动鼠标键盘）和看屏幕（look_at_screen）。接管只用于明确具体的图形界面任务，能用命令解决的别接管；每步吃一次额度。",
@@ -166,14 +243,63 @@ impl BrainService {
         std::thread::spawn(move || {
             let engine = svc.voice_engine();
             engine.set_thinking(true);
-            let answer = match svc.ask("voice", &text, true) {
-                Ok(a) => a,
-                Err(e) => format!("抱歉，刚才没处理好。{e}"),
+            // 播报队列：垫话先入队，模型流式分句随后入队，单线程
+            // 顺序朗读；barge-in 打断当前句后整队作废（speak 返回
+            // false 即取消剩余），新一轮问答不受影响。
+            let (tx, rx) = std::sync::mpsc::channel::<String>();
+            let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let speaker = {
+                let engine = engine.clone();
+                let cancelled = cancelled.clone();
+                std::thread::spawn(move || {
+                    while let Ok(sentence) = rx.recv() {
+                        if cancelled.load(std::sync::atomic::Ordering::SeqCst)
+                            || !engine.is_active()
+                        {
+                            continue;
+                        }
+                        if !engine.speak(&sentence) {
+                            cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
+                    }
+                })
             };
-            engine.set_thinking(false);
-            if engine.is_active() {
-                engine.speak(&answer);
+            // 复杂问题先垫一句语气词，与模型生成并行（简单问题不加）
+            if is_complex_question(&text) {
+                let seed = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos() as u64)
+                    .unwrap_or(0);
+                let _ = tx.send(pick_filler(seed).to_string());
             }
+            let spoken_content = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let speak_cb: Arc<dyn Fn(String) + Send + Sync> = {
+                let tx = tx.clone();
+                let spoken_content = spoken_content.clone();
+                Arc::new(move |sentence: String| {
+                    spoken_content.store(true, std::sync::atomic::Ordering::SeqCst);
+                    let _ = tx.send(sentence);
+                })
+            };
+            let result = svc.ask("voice", &text, true, Some(speak_cb));
+            engine.set_thinking(false);
+            match result {
+                Ok(answer) => {
+                    // 流式没念出任何内容时整段补念（兜底不丢答）
+                    if !spoken_content.load(std::sync::atomic::Ordering::SeqCst)
+                        && !answer.trim().is_empty()
+                    {
+                        let _ = tx.send(answer);
+                    }
+                }
+                Err(e) => {
+                    if !spoken_content.load(std::sync::atomic::Ordering::SeqCst) {
+                        let _ = tx.send(format!("抱歉，刚才没处理好。{e}"));
+                    }
+                }
+            }
+            drop(tx);
+            let _ = speaker.join();
         });
     }
 
@@ -301,7 +427,7 @@ impl BrainService {
                 return;
             }
         };
-        let result = self.ask(job_id, text, voice_mode);
+        let result = self.ask(job_id, text, voice_mode, None);
         self.scheduler.release(&lease);
         match result {
             Ok(answer) => {
@@ -382,7 +508,13 @@ impl BrainService {
         (system, cursor)
     }
 
-    fn ask(&self, job_id: &str, user_text: &str, voice_mode: bool) -> Result<String, String> {
+    fn ask(
+        &self,
+        job_id: &str,
+        user_text: &str,
+        voice_mode: bool,
+        speak: Option<Arc<dyn Fn(String) + Send + Sync>>,
+    ) -> Result<String, String> {
         let cfg = self.cfg();
         let mut llm = Llm::from_cfg(&cfg);
         if voice_mode {
@@ -415,11 +547,32 @@ impl BrainService {
             status(format!("思考中…模型正忙，自动重试（第 {attempt} 次）"));
         };
         let mut answer: Option<String> = None;
+        // 流式分句缓冲（跨轮保留，轮末 flush）
+        let speak_buf = Mutex::new(String::new());
         for rnd in 0..max_rounds {
             status(format!("思考中…（第 {} 轮）", rnd + 1));
             let specs = tools::tool_specs(&cfg);
-            let reply = llm
-                .complete(
+            let reply = match &speak {
+                Some(cb) => {
+                    let on_delta = |piece: &str| {
+                        let mut buf = speak_buf.lock().unwrap();
+                        buf.push_str(piece);
+                        for sentence in take_sentences(&mut buf, false) {
+                            cb(sentence);
+                        }
+                    };
+                    llm.complete_streaming(
+                        &self.paths,
+                        &cfg,
+                        &system,
+                        &messages,
+                        Some(&specs),
+                        "user",
+                        &on_retry,
+                        &on_delta,
+                    )
+                }
+                None => llm.complete(
                     &self.paths,
                     &cfg,
                     &system,
@@ -427,8 +580,16 @@ impl BrainService {
                     Some(&specs),
                     "user",
                     &on_retry,
-                )
-                .map_err(|e| e.friendly())?;
+                ),
+            }
+            .map_err(|e| e.friendly())?;
+            if let Some(cb) = &speak {
+                // 轮末把残句念完（工具轮的进度话/最终答尾巴）
+                let mut buf = speak_buf.lock().unwrap();
+                for sentence in take_sentences(&mut buf, true) {
+                    cb(sentence);
+                }
+            }
             if pending_cursor > 0.0 {
                 store::commit_cursor(&self.paths, pending_cursor);
                 pending_cursor = 0.0;
@@ -455,8 +616,32 @@ impl BrainService {
             Some(a) => a,
             None => {
                 status("工具轮数用尽，整理结果…".into());
-                let reply = llm
-                    .complete(
+                let reply = match &speak {
+                    Some(cb) => {
+                        let on_delta = |piece: &str| {
+                            let mut buf = speak_buf.lock().unwrap();
+                            buf.push_str(piece);
+                            for sentence in take_sentences(&mut buf, false) {
+                                cb(sentence);
+                            }
+                        };
+                        let r = llm.complete_streaming(
+                            &self.paths,
+                            &cfg,
+                            &system,
+                            &messages,
+                            None,
+                            "user",
+                            &on_retry,
+                            &on_delta,
+                        );
+                        let mut buf = speak_buf.lock().unwrap();
+                        for sentence in take_sentences(&mut buf, true) {
+                            cb(sentence);
+                        }
+                        r
+                    }
+                    None => llm.complete(
                         &self.paths,
                         &cfg,
                         &system,
@@ -464,8 +649,9 @@ impl BrainService {
                         None,
                         "user",
                         &on_retry,
-                    )
-                    .map_err(|e| e.friendly())?;
+                    ),
+                }
+                .map_err(|e| e.friendly())?;
                 if pending_cursor > 0.0 {
                     store::commit_cursor(&self.paths, pending_cursor);
                 }
@@ -1770,5 +1956,32 @@ mod tests {
         assert!(cands
             .iter()
             .any(|c| c["target"].as_str().unwrap_or("").starts_with("daily/")));
+    }
+
+    #[test]
+    fn sentence_splitter_streaming() {
+        let mut buf = String::new();
+        buf.push_str("你好，今天");
+        assert!(take_sentences(&mut buf, false).is_empty());
+        buf.push_str("天气不错。我们去散步吧！还有");
+        assert_eq!(
+            take_sentences(&mut buf, false),
+            vec!["你好，今天天气不错。", "我们去散步吧！"]
+        );
+        assert_eq!(take_sentences(&mut buf, true), vec!["还有"]);
+        // 长句无句号：软标点处切，不等整段
+        let mut long = "这是一个很长的句子没有句号只有逗号，".repeat(3);
+        let out = take_sentences(&mut long, false);
+        assert!(!out.is_empty());
+    }
+
+    #[test]
+    fn complex_question_filler_gate() {
+        assert!(!is_complex_question("你好"));
+        assert!(!is_complex_question("现在几点"));
+        assert!(!is_complex_question("打开记事本"));
+        assert!(is_complex_question("为什么天是蓝色的"));
+        assert!(is_complex_question("帮我分析一下考研和直接就业哪个更适合我"));
+        assert!(FILLERS.contains(&pick_filler(7)));
     }
 }

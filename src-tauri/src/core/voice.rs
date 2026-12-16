@@ -37,8 +37,8 @@ use std::time::{Duration, Instant};
 pub const SAMPLE_RATE: u32 = 16_000;
 /// Silero VAD 窗口（32ms @16k）
 pub const FRAME: usize = 512;
-/// 用户定：最后音节后静默 2 秒发送
-pub const SILENCE_SECONDS: f32 = 2.0;
+/// 用户定（2026-12-16 改）：最后音节后静默 1 秒发送（原 2 秒）
+pub const SILENCE_SECONDS: f32 = 1.0;
 /// 单句上限，防环境噪音无限录
 pub const MAX_UTTERANCE: f32 = 60.0;
 /// 播放采样率（edge-tts 原生 24k，Matcha 重采样对齐）

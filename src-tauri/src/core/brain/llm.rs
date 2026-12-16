@@ -3,7 +3,7 @@
 //! 预算熔断与 429 分类重试与 Python 版一致；系统代理自动跟随
 //! （环境变量优先，其次 Windows 注册表 Internet Settings）。
 
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -436,6 +436,37 @@ fn http_request_inner(
     })
 }
 
+/// HTTP 错误状态 -> LlmError（post_json 与流式共用同一分类口径）。
+fn err_from_status(status: u16, headers: &[(String, String)], raw: &[u8]) -> LlmError {
+    let body = store::truncate_chars(&String::from_utf8_lossy(raw), 4000);
+    if status == 429 {
+        let (kind, retry_after, retryable) = classify_429(&body, headers);
+        LlmError {
+            message: "HTTP 429".into(),
+            status: Some(429),
+            detail: body,
+            retryable,
+            kind,
+            retry_after,
+            next_retry_at: None,
+        }
+    } else {
+        LlmError {
+            message: format!("HTTP {status}"),
+            status: Some(status),
+            detail: body,
+            retryable: matches!(status, 408 | 425 | 500 | 502 | 503 | 504),
+            kind: if matches!(status, 401 | 403) {
+                "permission".into()
+            } else {
+                String::new()
+            },
+            retry_after: None,
+            next_retry_at: None,
+        }
+    }
+}
+
 fn post_json(
     url: &str,
     headers: &[(String, String)],
@@ -454,39 +485,7 @@ fn post_json(
                 next_retry_at: None,
             })
         }
-        Ok(res) => {
-            let body = store::truncate_chars(
-                &String::from_utf8_lossy(&res.body),
-                4000,
-            );
-            if res.status == 429 {
-                let (kind, retry_after, retryable) =
-                    classify_429(&body, &res.headers);
-                Err(LlmError {
-                    message: "HTTP 429".into(),
-                    status: Some(429),
-                    detail: body,
-                    retryable,
-                    kind,
-                    retry_after,
-                    next_retry_at: None,
-                })
-            } else {
-                Err(LlmError {
-                    message: format!("HTTP {}", res.status),
-                    status: Some(res.status),
-                    detail: body,
-                    retryable: matches!(res.status, 408 | 425 | 500 | 502 | 503 | 504),
-                    kind: if matches!(res.status, 401 | 403) {
-                        "permission".into()
-                    } else {
-                        String::new()
-                    },
-                    retry_after: None,
-                    next_retry_at: None,
-                })
-            }
-        }
+        Ok(res) => Err(err_from_status(res.status, &res.headers, &res.body)),
         Err(e) => Err(LlmError {
             message: format!("网络错误: {e}"),
             status: None,
@@ -580,6 +579,49 @@ impl Llm {
         purpose: &str,
         on_retry: &dyn Fn(u32, f64),
     ) -> Result<LlmReply, LlmError> {
+        self.complete_inner(paths, cfg, system, messages, tools, purpose, on_retry, None)
+    }
+
+    /// 流式版：文本增量经 on_text 逐段回调（语音分句播报用），
+    /// 预算/429/重试口径与 complete 一致；已回调出文本后出错不再
+    /// 重试（防已念出口的内容重复念）。Anthropic 暂无流式实现，
+    /// 整段文本一次性回调，行为等价旧路径。
+    pub fn complete_streaming(
+        &self,
+        paths: &Paths,
+        cfg: &Map<String, Value>,
+        system: &str,
+        messages: &[Value],
+        tools: Option<&[Value]>,
+        purpose: &str,
+        on_retry: &dyn Fn(u32, f64),
+        on_text: &dyn Fn(&str),
+    ) -> Result<LlmReply, LlmError> {
+        self.complete_inner(
+            paths, cfg, system, messages, tools, purpose, on_retry, Some(on_text),
+        )
+    }
+
+    fn complete_inner(
+        &self,
+        paths: &Paths,
+        cfg: &Map<String, Value>,
+        system: &str,
+        messages: &[Value],
+        tools: Option<&[Value]>,
+        purpose: &str,
+        on_retry: &dyn Fn(u32, f64),
+        on_text: Option<&dyn Fn(&str)>,
+    ) -> Result<LlmReply, LlmError> {
+        let emitted = std::cell::Cell::new(false);
+        let tracking = |t: &str| {
+            if !t.is_empty() {
+                emitted.set(true);
+            }
+            if let Some(cb) = on_text {
+                cb(t);
+            }
+        };
         let mut attempt: u32 = 0;
         let mut rate_retries: u32 = 0;
         loop {
@@ -599,13 +641,25 @@ impl Llm {
                 });
             }
             let result = if self.anthropic {
-                self.anthropic(system, messages, tools)
+                let r = self.anthropic(system, messages, tools);
+                if let (Ok(reply), Some(_)) = (&r, on_text) {
+                    if !reply.text.is_empty() {
+                        tracking(&reply.text);
+                    }
+                }
+                r
+            } else if on_text.is_some() {
+                self.openai_stream(system, messages, tools, &tracking)
             } else {
                 self.openai(system, messages, tools)
             };
             match result {
                 Ok(r) => return Ok(r),
                 Err(mut e) => {
+                    if emitted.get() {
+                        // 已有文本念出口，重试会重复念，直接报错
+                        return Err(e);
+                    }
                     log_llm(
                         paths,
                         &format!(
@@ -728,12 +782,12 @@ impl Llm {
         })
     }
 
-    fn openai(
+    fn openai_payload(
         &self,
         system: &str,
         messages: &[Value],
         tools: Option<&[Value]>,
-    ) -> Result<LlmReply, LlmError> {
+    ) -> Value {
         let mut msgs = vec![json!({"role": "system", "content": system})];
         msgs.extend(messages.iter().cloned());
         let mut payload = json!({
@@ -765,6 +819,16 @@ impl Llm {
                     .collect(),
             );
         }
+        payload
+    }
+
+    fn openai(
+        &self,
+        system: &str,
+        messages: &[Value],
+        tools: Option<&[Value]>,
+    ) -> Result<LlmReply, LlmError> {
+        let payload = self.openai_payload(system, messages, tools);
         let headers = vec![
             ("Authorization".into(), format!("Bearer {}", self.key)),
             ("content-type".into(), "application/json".into()),
@@ -801,6 +865,161 @@ impl Llm {
             text,
             calls,
             assistant: m,
+        })
+    }
+
+    /// OpenAI 兼容 SSE 流式：delta.content 逐段回调 on_text，
+    /// delta.tool_calls 按 index 累积 id/name/arguments。
+    /// 服务端不认 stream 直接报错时由上层按普通错误处理（不静默降级，
+    /// 防预算双扣）；Gemini 兼容端点支持 stream。
+    fn openai_stream(
+        &self,
+        system: &str,
+        messages: &[Value],
+        tools: Option<&[Value]>,
+        on_text: &dyn Fn(&str),
+    ) -> Result<LlmReply, LlmError> {
+        let mut payload = self.openai_payload(system, messages, tools);
+        payload["stream"] = json!(true);
+        let url = format!("{}/chat/completions", self.base);
+        let agent = agent_for_redirects(&url, None, 180, 5);
+        let data = serde_json::to_vec(&payload).unwrap_or_default();
+        let resp = agent
+            .post(&url)
+            .set(
+                "User-Agent",
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36",
+            )
+            .set("Authorization", &format!("Bearer {}", self.key))
+            .set("content-type", "application/json")
+            .set("accept", "text/event-stream")
+            .send_bytes(&data);
+        let resp = match resp {
+            Ok(r) => r,
+            Err(ureq::Error::Status(_, r)) => r,
+            Err(e) => {
+                return Err(LlmError {
+                    message: format!("网络错误: {e}"),
+                    status: None,
+                    detail: e.to_string(),
+                    retryable: true,
+                    kind: String::new(),
+                    retry_after: None,
+                    next_retry_at: None,
+                })
+            }
+        };
+        let status = resp.status();
+        if status >= 400 {
+            let headers: Vec<(String, String)> = resp
+                .headers_names()
+                .iter()
+                .filter_map(|n| resp.header(n).map(|v| (n.clone(), v.to_string())))
+                .collect();
+            let mut raw = Vec::new();
+            let _ = resp.into_reader().take(64 * 1024).read_to_end(&mut raw);
+            return Err(err_from_status(status, &headers, &raw));
+        }
+        let mut text = String::new();
+        // index -> (id, name, arguments)
+        let mut calls_acc: std::collections::BTreeMap<usize, (String, String, String)> =
+            std::collections::BTreeMap::new();
+        let reader = BufReader::new(resp.into_reader());
+        for line in reader.lines() {
+            let line = line.map_err(|e| LlmError {
+                message: format!("网络错误: {e}"),
+                status: None,
+                detail: e.to_string(),
+                retryable: true,
+                kind: String::new(),
+                retry_after: None,
+                next_retry_at: None,
+            })?;
+            let Some(data) = line.strip_prefix("data:") else {
+                continue;
+            };
+            let data = data.trim();
+            if data.is_empty() || data == "[DONE]" {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<Value>(data) else {
+                continue;
+            };
+            if let Some(err) = v.get("error") {
+                let msg = err["message"].as_str().unwrap_or("流式响应错误").to_string();
+                return Err(LlmError {
+                    message: msg.clone(),
+                    status: Some(status),
+                    detail: msg,
+                    retryable: false,
+                    kind: String::new(),
+                    retry_after: None,
+                    next_retry_at: None,
+                });
+            }
+            let Some(delta) = v
+                .get("choices")
+                .and_then(|c| c.as_array())
+                .and_then(|a| a.first())
+                .and_then(|c| c.get("delta"))
+            else {
+                continue;
+            };
+            // content 可能是字符串或分段数组（兼容端点两种都见过）
+            let piece: String = match &delta["content"] {
+                Value::String(t) => t.clone(),
+                Value::Array(parts) => parts
+                    .iter()
+                    .filter_map(|part| part["text"].as_str())
+                    .collect(),
+                _ => String::new(),
+            };
+            if !piece.is_empty() {
+                text.push_str(&piece);
+                on_text(&piece);
+            }
+            if let Some(tcs) = delta["tool_calls"].as_array() {
+                for tc in tcs {
+                    let idx = tc["index"].as_u64().unwrap_or(0) as usize;
+                    let entry = calls_acc.entry(idx).or_default();
+                    if let Some(id) = tc["id"].as_str() {
+                        if !id.is_empty() {
+                            entry.0 = id.to_string();
+                        }
+                    }
+                    if let Some(name) = tc["function"]["name"].as_str() {
+                        if !name.is_empty() {
+                            entry.1 = name.to_string();
+                        }
+                    }
+                    if let Some(args) = tc["function"]["arguments"].as_str() {
+                        entry.2.push_str(args);
+                    }
+                }
+            }
+        }
+        let mut calls = Vec::new();
+        let mut assistant_calls = Vec::new();
+        for (_, (id, name, args)) in calls_acc {
+            if name.is_empty() {
+                continue;
+            }
+            let input = serde_json::from_str::<Value>(&args).unwrap_or_else(|_| json!({}));
+            assistant_calls.push(json!({
+                "id": id,
+                "type": "function",
+                "function": {"name": name, "arguments": args},
+            }));
+            calls.push(ToolCall { id, name, input });
+        }
+        let mut assistant = json!({"role": "assistant", "content": text});
+        if !assistant_calls.is_empty() {
+            assistant["tool_calls"] = Value::Array(assistant_calls);
+        }
+        Ok(LlmReply {
+            text,
+            calls,
+            assistant,
         })
     }
 
@@ -1165,4 +1384,55 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         assert!(proxy_alive(&format!("http://127.0.0.1:{port}")));
     }
+
+    #[test]
+    fn openai_stream_sse_text_and_tool_calls() {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 8192];
+            let _ = stream.read(&mut buf);
+            let chunks = [
+                json!({"choices":[{"delta":{"content":"你好，"}}]}),
+                json!({"choices":[{"delta":{"content":"世界。"}}]}),
+                json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"read_memory","arguments":"{\"path\":"}}]}}]}),
+                json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"MEMORY.md\"}"}}]}}]}),
+            ];
+            let mut body = String::new();
+            for c in &chunks {
+                body.push_str(&format!("data: {c}\n\n"));
+            }
+            body.push_str("data: [DONE]\n\n");
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        });
+        let llm = Llm {
+            provider: "compatible".into(),
+            key: "test".into(),
+            model: "mock".into(),
+            base: format!("http://127.0.0.1:{port}"),
+            max_tokens: 128,
+            think: "off".into(),
+            anthropic: false,
+        };
+        let pieces = std::sync::Mutex::new(Vec::new());
+        let reply = llm
+            .openai_stream("sys", &[json!({"role":"user","content":"hi"})], None, &|t| {
+                pieces.lock().unwrap().push(t.to_string());
+            })
+            .unwrap();
+        server.join().unwrap();
+        assert_eq!(reply.text, "你好，世界。");
+        assert_eq!(*pieces.lock().unwrap(), vec!["你好，", "世界。"]);
+        assert_eq!(reply.calls.len(), 1);
+        assert_eq!(reply.calls[0].name, "read_memory");
+        assert_eq!(reply.calls[0].input["path"], "MEMORY.md");
+    }
+
 }
