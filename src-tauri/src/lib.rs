@@ -425,13 +425,13 @@ fn approval_pending(state: State<ShellState>) -> Vec<PendingApproval> {
 }
 
 #[tauri::command]
-fn approval_decide(state: State<ShellState>, id: String, approved: bool) -> bool {
+fn approval_decide(state: State<ShellState>, id: String, approved: bool, remember: Option<bool>) -> bool {
     state
         .approvals
         .lock()
         .unwrap()
         .as_ref()
-        .map(|a| a.decide(&id, approved))
+        .map(|a| a.decide_remember(&id, approved, remember.unwrap_or(false)))
         .unwrap_or(false)
 }
 
@@ -630,6 +630,7 @@ fn start_core_gate() -> Option<(ServiceInfo, Arc<ApprovalRegistry>, Arc<BrainSer
         audit: Arc::new(AuditLog::new(agent_dir)),
         approvals: approvals.clone(),
         approval_timeout: Duration::from_secs(300),
+            approval_cache: std::sync::Mutex::new(std::collections::HashSet::new()),
         roots,
     });
     let scheduler = Arc::new(Scheduler::new(2, Duration::from_secs(900)));

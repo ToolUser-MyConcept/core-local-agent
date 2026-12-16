@@ -607,7 +607,9 @@ impl McpClient {
         );
         let decision = gate.decide(&DecideRequest {
             kind: "approve_only".into(),
-            action: "调用 MCP 工具".into(),
+            action: "mcp_call".into(),
+            tool: format!("{server}.{tool}"),
+            args_text: args_text.clone(),
             title: "调用 MCP 工具".into(),
             detail: detail.clone(),
             ..Default::default()
@@ -707,6 +709,7 @@ mod tests {
             audit: Arc::new(AuditLog::new(paths.agent_dir.clone())),
             approvals: Arc::new(ApprovalRegistry::new()),
             approval_timeout: Duration::from_millis(300),
+            approval_cache: std::sync::Mutex::new(std::collections::HashSet::new()),
         });
         (paths, cfg, gate)
     }

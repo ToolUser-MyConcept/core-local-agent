@@ -61,6 +61,7 @@ interface Approval {
   id: string;
   title: string;
   detail: string;
+  cacheable?: boolean;
 }
 
 /** 事件轮询：状态、审批、语音状态统一从 Python 服务拉取。 */
@@ -183,7 +184,7 @@ function Panel() {
         setApproval((cur) =>
           cur && pending.some((p) => p.id === cur.id)
             ? cur
-            : { id: pending[0].id, title: pending[0].title, detail: pending[0].detail },
+            : { id: pending[0].id, title: pending[0].title, detail: pending[0].detail, cacheable: pending[0].cacheable },
         );
       }
     }, 800);
@@ -646,18 +647,52 @@ function Settings() {
 
       <section className="card">
         <h2>{t("permission", lang)}</h2>
+        <p className="note">{t("sandbox", lang)}</p>
         <div className="seg">
-          {(["full", "approve", "chat"] as const).map((mode) => (
+          {(["readonly", "workspace", "unrestricted"] as const).map((mode) => (
             <button
               key={mode}
-              className={state.permission_mode === mode ? "on" : ""}
-              onClick={() => patch({ permission_mode: mode })}
+              className={state.sandbox_mode === mode ? "on" : ""}
+              onClick={() => patch({ sandbox_mode: mode })}
             >
-              {t(`perm_${mode}`, lang)}
+              {t(`sandbox_${mode}`, lang)}
             </button>
           ))}
         </div>
-        <p className="note">{t(`perm_${state.permission_mode}_desc`, lang)}</p>
+        <p className="note">{t("sandbox_desc", lang)}</p>
+        <p className="note">{t("approval_axis", lang)}</p>
+        <div className="seg">
+          {(["always", "on_escalation", "never"] as const).map((mode) => (
+            <button
+              key={mode}
+              className={state.approval_policy === mode ? "on" : ""}
+              onClick={() => patch({ approval_policy: mode })}
+            >
+              {t(`approval_${mode}`, lang)}
+            </button>
+          ))}
+        </div>
+        <p className="note">{t("approval_desc", lang)}</p>
+        <p className="note">{t("approval_cache", lang)}</p>
+        {(state.approval_cache ?? []).length === 0 ? (
+          <p className="note">{t("approval_cache_empty", lang)}</p>
+        ) : (
+          <>
+            {(state.approval_cache ?? []).map((key) => (
+              <div className="row" key={key}>
+                <span className="note">{key}</span>
+                <button
+                  onClick={() => patch({ approval_cache_revoke: key })}
+                >
+                  {t("approval_cache_revoke", lang)}
+                </button>
+              </div>
+            ))}
+            <button onClick={() => patch({ approval_cache_clear: true })}>
+              {t("approval_cache_clear", lang)}
+            </button>
+          </>
+        )}
       </section>
 
       <section className="card">
@@ -950,7 +985,7 @@ function ApprovalWindow() {
       if (!alive) return;
       setApproval(
         pending.length > 0
-          ? { id: pending[0].id, title: pending[0].title, detail: pending[0].detail }
+          ? { id: pending[0].id, title: pending[0].title, detail: pending[0].detail, cacheable: pending[0].cacheable }
           : null,
       );
     };
@@ -961,11 +996,11 @@ function ApprovalWindow() {
       clearInterval(timer);
     };
   }, []);
-  const decide = async (approved: boolean) => {
+  const decide = async (approved: boolean, remember = false) => {
     if (!approval) return;
     const id = approval.id;
     setApproval(null);
-    await api.approve(id, approved).catch(() => {});
+    await api.approve(id, approved, remember).catch(() => {});
     await hideSelf();
   };
   return (
@@ -977,6 +1012,11 @@ function ApprovalWindow() {
           <pre>{approval.detail}</pre>
           <div className="approval-actions">
             <button onClick={() => decide(false)}>{t("approve_no", lang)}</button>
+            {approval.cacheable && (
+              <button onClick={() => decide(true, true)}>
+                {t("approve_remember", lang)}
+              </button>
+            )}
             <button className="primary" onClick={() => decide(true)}>
               {t("approve_yes", lang)}
             </button>

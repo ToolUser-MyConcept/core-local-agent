@@ -11,6 +11,9 @@ export interface CoreState {
   ready: boolean;
   language: "zh" | "en";
   permission_mode: "full" | "approve" | "chat";
+  sandbox_mode: "readonly" | "workspace" | "unrestricted";
+  approval_policy: "always" | "on_escalation" | "never";
+  approval_cache: string[];
   think_level: "off" | "low" | "medium" | "high";
   activity_collection_enabled: boolean;
   candidates: number;
@@ -141,10 +144,10 @@ export const api = {
       "GET",
       `/job?id=${encodeURIComponent(id)}`,
     ),
-  approve: async (id: string, approved: boolean) => {
+  approve: async (id: string, approved: boolean, remember = false) => {
     // Rust 审批注册表优先（Tauri command 直连）；HTTP 审批兜底
     try {
-      const ok = await invoke<boolean>("approval_decide", { id, approved });
+      const ok = await invoke<boolean>("approval_decide", { id, approved, remember });
       if (ok) return { ok: true };
     } catch {
       /* 继续兜底 */
@@ -153,19 +156,19 @@ export const api = {
       const resp = await fetch(gateBase + "/approval/decide", {
         method: "POST",
         headers: { "Content-Type": "application/json", "X-Core-Token": gateToken },
-        body: JSON.stringify({ id, approved }),
+        body: JSON.stringify({ id, approved, remember }),
       });
       if (resp.ok) return { ok: true };
     }
-    return call<{ ok: boolean }>("POST", "/approve", { id, approved });
+    return call<{ ok: boolean }>("POST", "/approve", { id, approved, remember });
   },
   gatePending: async (): Promise<
-    { id: string; title: string; detail: string }[]
+    { id: string; title: string; detail: string; cacheable?: boolean }[]
   > => {
     try {
-      return await invoke<{ id: string; title: string; detail: string }[]>(
-        "approval_pending",
-      );
+      return await invoke<
+        { id: string; title: string; detail: string; cacheable?: boolean }[]
+      >("approval_pending");
     } catch {
       /* 继续 HTTP 兜底 */
     }
@@ -175,7 +178,7 @@ export const api = {
     });
     if (!resp.ok) return [];
     const data = (await resp.json()) as {
-      pending: { id: string; title: string; detail: string }[];
+      pending: { id: string; title: string; detail: string; cacheable?: boolean }[];
     };
     return data.pending ?? [];
   },

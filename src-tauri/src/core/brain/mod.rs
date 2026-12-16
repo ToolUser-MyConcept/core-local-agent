@@ -22,7 +22,7 @@ use serde_json::{json, Map, Value};
 use super::computer;
 use super::exec::ExecEngine;
 use super::voice::{vlog, TtsSelection, VoiceCallbacks, VoiceEngine, ACKS, FILLERS};
-use super::gate::Gate;
+use super::gate::{axes_from_mode, mode_from_axes, ApprovalPolicy, Gate, Mode, SandboxMode};
 use super::policy;
 use super::scheduler::Scheduler;
 use llm::Llm;
@@ -432,6 +432,15 @@ impl BrainService {
             "ready": store::config_ready(&cfg),
             "language": if store::cfg_str(&cfg, "language").is_empty() { "zh" } else { store::cfg_str(&cfg, "language") },
             "permission_mode": if store::cfg_str(&cfg, "permission_mode").is_empty() { "approve" } else { store::cfg_str(&cfg, "permission_mode") },
+            "sandbox_mode": match SandboxMode::parse(store::cfg_str(&cfg, "sandbox_mode")) {
+                Some(m) => m.as_str(),
+                None => axes_from_mode(Mode::parse(store::cfg_str(&cfg, "permission_mode"))).0.as_str(),
+            },
+            "approval_policy": match ApprovalPolicy::parse(store::cfg_str(&cfg, "approval_policy")) {
+                Some(m) => m.as_str(),
+                None => axes_from_mode(Mode::parse(store::cfg_str(&cfg, "permission_mode"))).1.as_str(),
+            },
+            "approval_cache": self.gate.cache_list(),
             "think_level": if store::cfg_str(&cfg, "think_level").is_empty() { "off" } else { store::cfg_str(&cfg, "think_level") },
             "activity_collection_enabled": store::collection_enabled(&self.paths, Some(&cfg)),
             "candidates": store::candidates_list(&self.paths).len(),
@@ -1017,9 +1026,11 @@ impl BrainService {
         let patch = patch
             .as_object()
             .ok_or_else(|| "settings must be an object".to_string())?;
-        let rules: [(&str, &[&str]); 6] = [
+        let rules: [(&str, &[&str]); 8] = [
             ("language", &["zh", "en"]),
             ("permission_mode", &["full", "approve", "chat"]),
+            ("sandbox_mode", &["readonly", "workspace", "unrestricted"]),
+            ("approval_policy", &["always", "on_escalation", "never"]),
             ("think_level", &["off", "low", "medium", "high"]),
             ("tts_engine", &["edge", "matcha", "sapi"]),
             ("tts_voice", super::voice::EDGE_VOICES),
@@ -1050,6 +1061,15 @@ impl BrainService {
                 changed.push(("model".into(), json!(model)));
             }
         }
+        // 批准缓存撤销：clear 全清，revoke 按键删一条
+        if patch.get("approval_cache_clear").and_then(|v| v.as_bool()) == Some(true) {
+            self.gate.cache_clear();
+            return Ok(self.public_state());
+        }
+        if let Some(key) = patch.get("approval_cache_revoke").and_then(|v| v.as_str()) {
+            self.gate.cache_revoke(key);
+            return Ok(self.public_state());
+        }
         if changed.is_empty() {
             return Ok(self.public_state());
         }
@@ -1058,6 +1078,21 @@ impl BrainService {
         for (k, v) in &changed {
             cfg.insert(k.clone(), v.clone());
             names.push(k.clone());
+        }
+        // 两轴任一变更：同步派生旧档（工具暴露逻辑）并清空批准缓存
+        if names.iter().any(|n| n == "sandbox_mode" || n == "approval_policy") {
+            let sandbox = SandboxMode::parse(store::cfg_str(&cfg, "sandbox_mode"))
+                .unwrap_or_else(|| axes_from_mode(
+                    Mode::parse(store::cfg_str(&cfg, "permission_mode"))).0);
+            let approval = ApprovalPolicy::parse(store::cfg_str(&cfg, "approval_policy"))
+                .unwrap_or_else(|| axes_from_mode(
+                    Mode::parse(store::cfg_str(&cfg, "permission_mode"))).1);
+            // 另一轴未显式设置时把等价值一并落盘，避免半新半旧
+            cfg.insert("sandbox_mode".into(), json!(sandbox.as_str()));
+            cfg.insert("approval_policy".into(), json!(approval.as_str()));
+            cfg.insert("permission_mode".into(),
+                       json!(mode_from_axes(sandbox, approval).as_str()));
+            self.gate.cache_clear();
         }
         store::save_config(&self.paths, &cfg)?;
         if let Some((_, v)) = changed
@@ -1230,7 +1265,8 @@ impl BrainService {
             ("POST", "/approve") => {
                 let id = body["id"].as_str().unwrap_or("");
                 let approved = body["approved"].as_bool().unwrap_or(false);
-                let ok = self.gate.approvals.decide(id, approved);
+                let remember = body["remember"].as_bool().unwrap_or(false);
+                let ok = self.gate.approvals.decide_remember(id, approved, remember);
                 if ok {
                     self.emit(
                         "approval_done",
@@ -1713,6 +1749,7 @@ mod tests {
             audit: Arc::new(AuditLog::new(paths.agent_dir.clone())),
             approvals: Arc::new(ApprovalRegistry::new()),
             approval_timeout: Duration::from_millis(300),
+            approval_cache: std::sync::Mutex::new(std::collections::HashSet::new()),
         });
         let exec = Arc::new(ExecEngine::new(gate.clone()));
         let scheduler = Arc::new(Scheduler::new(2, Duration::from_secs(900)));

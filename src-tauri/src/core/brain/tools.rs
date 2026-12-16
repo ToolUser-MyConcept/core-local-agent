@@ -649,6 +649,7 @@ mod tests {
             audit: Arc::new(AuditLog::new(paths.agent_dir.clone())),
             approvals: Arc::new(ApprovalRegistry::new()),
             approval_timeout: Duration::from_millis(300),
+            approval_cache: std::sync::Mutex::new(std::collections::HashSet::new()),
         });
         let exec = Arc::new(ExecEngine::new(gate.clone()));
         (paths, cfg, gate, exec, McpClient::new())

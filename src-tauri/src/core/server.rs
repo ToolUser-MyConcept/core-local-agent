@@ -192,7 +192,8 @@ fn handle(
         ("POST", "/approval/decide") => {
             let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("");
             let approved = body.get("approved").and_then(|v| v.as_bool()).unwrap_or(false);
-            let ok = gate.approvals.decide(id, approved);
+            let remember = body.get("remember").and_then(|v| v.as_bool()).unwrap_or(false);
+            let ok = gate.approvals.decide_remember(id, approved, remember);
             respond_origin(&mut stream, if ok { 200 } else { 404 }, &serde_json::json!({"ok": ok}), &origin);
         }
         ("POST", "/audit") => {

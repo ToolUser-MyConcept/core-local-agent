@@ -1953,6 +1953,7 @@ mod tests {
             audit,
             approvals: Arc::new(ApprovalRegistry::new()),
             approval_timeout: Duration::from_millis(200),
+            approval_cache: std::sync::Mutex::new(std::collections::HashSet::new()),
         });
         (gate, TempDir(dir))
     }
