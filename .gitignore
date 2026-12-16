@@ -1,5 +1,5 @@
-# Core — Local Agent 仓库忽略规则（P2，2026-12-14）
-# 原则：只入库源码、测试、soul 设定与 MCP 固定清单；
+# Core — Local Agent 仓库忽略规则
+# 原则：只入库 Rust/前端源码、soul 模板与 MCP 固定清单；
 # 密钥、配置、记忆、日志、模型与第三方大文件一律不入库。
 
 # 本地状态与密钥（config 在 ~/.wbagent，本就不在仓库内，双保险）
@@ -41,3 +41,7 @@ frontend/public/orb/
 # v2 Rust 构建产物
 src-tauri/target/
 src-tauri/gen/
+
+# 部署备份与验收产物
+*.bak*
+acceptance-*/

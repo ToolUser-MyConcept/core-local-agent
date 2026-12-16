@@ -1,8 +1,0 @@
-# Core — Local Agent 运行依赖（Windows + Python 3.11+）
-customtkinter>=5.2
-Pillow>=10.0
-numpy>=1.26
-# 语音通话（本机识别/合成；不需要语音可删这三行）
-sherpa-onnx>=1.10
-sounddevice>=0.4
-edge-tts>=6.1

@@ -15,23 +15,28 @@
   说话可打断；Ctrl+Alt+V / Win+` 或悬停 X 退出。
 - **看屏接管**：Gemini Computer Use 截图理解 + 鼠标键盘操作，
   蓝色呼吸光晕提示，你一动鼠标即暂停，Esc 急停。
-- **执行与权限三档**：完全权限 / 需审批（默认）/ 仅聊天；
-  硬拦截（注册表、系统设置、关机、自身源码与配置等）任何档位生效。
+- **执行与权限两轴**：「能碰什么」（只读 / 工作区内 / 不限范围）×
+  「何时问我」（每次问 / 越界才问 / 不问），另有批准缓存（同类不再问，
+  删除/截图/接管永不缓存）；硬拦截（注册表、系统设置、关机、自身
+  源码与配置等）任何设置生效。事务补丁多文件改动失败整包回滚。
 - **记忆候选制**：模型与自动提炼只能写待审核候选，你确认才进正式记忆。
 - **MCP**：预装固定版本 + 哈希清单，列工具不启动程序。
 - **可靠性**：看门狗崩溃自拉起、开机自启、请求预算熔断、审计日志。
 
 ## 安装（Windows）
 
-需要 Python 3.11+ 与 WebView2 Runtime（Win11 自带）。
+程序本体是单个 `core.exe`（Tauri + React + Rust，无 Python 运行时），
+需要 WebView2 Runtime（Win11 自带）。用 Release 包，或从源码构建
+（需 Rust + Node）：`scripts\build_v2.ps1`。
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File install.ps1
-python code\agent\agent.py
 ```
 
-安装脚本会装依赖、从源码编译动效宿主 `host.exe`、下载语音模型
-（约 400MB，只需一次；不需要语音可跳过下载，聊天功能不受影响）。
+安装脚本下载语音模型（约 400MB，只需一次；不需要语音可跳过，
+聊天不受影响）、预装固定版本 MCP server（需 Node + Python 3.11+，
+仅 MCP 的 fetch/time/search 三个 server 本身是 Python 包）、
+在 `%USERPROFILE%\.wbagent\` 生成示例配置。
 
 ## 填你自己的 API key
 
@@ -42,21 +47,22 @@ python code\agent\agent.py
 
 ## 目录
 
-- `code/agent/` 主程序（agent/ui/tools/executor/policy/computer/llm/i18n 等）
-- `code/agent/assets/live2d/host/` 动效宿主源码 `host.cs` + `build.ps1`
-- `code/perception/` 活动采集（focus_hook / context_reader）
+- `src-tauri/src/core/` Rust 核心：脑子（模型/工具/记忆/MCP）、
+  执行引擎、权限门控、语音、接管、活动采集；单测 `cargo test`
+- `frontend/` React 界面；`frontend/orb-src/` 能量球动效源文件
 - `Core/soul/` 人格设定模板（SOUL.md / IDENTITY.md，改成你自己的）
 - `Core/记忆/` 长期记忆（运行时生成，不入库）
-- `tests/` 回归测试套件：`python tests/run_tests.py`
-- `tools/mcp/manifest.json` MCP 固定版本清单（工具本体不入库）
+- `scripts/` 构建/开发/模型下载/MCP 预装脚本（PowerShell）
+- `tools/mcp/manifest.json` MCP 固定版本清单（工具本体不入库，
+  路径用 `${CORE_HOME}` 占位，启动时展开为程序根目录）
 - 不入库：`models/` 语音模型、配置与密钥、日志、WebView2 运行时档案
 
 ## 安全要点
 
-- 默认需审批档；自身源码/配置/审计/soul/正式记忆模型不可写（路径级策略）
+- 默认每次问；自身源码/配置/审计/soul/正式记忆模型不可写（路径级策略）
 - 敏感文件拒绝读取，web_fetch 禁本机/内网，截图需确认
 - 输入硬上限在执行层写死，模型参数调不高
-- 这是应用层策略，不是系统隔离：完全权限档请只在你信任的场景开启
+- 这是应用层策略，不是系统隔离：「不问」请只在你信任的场景开启
 
 ## 许可证
 

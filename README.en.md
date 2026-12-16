@@ -19,9 +19,12 @@ its territory is this PC.
 - **Screen takeover**: Gemini Computer Use screenshot understanding plus
   mouse/keyboard control, blue breathing halo, pauses when you grab the
   mouse, Esc emergency-stops.
-- **Three permission modes**: Full access / Ask first (default) / Chat only.
-  Hard blocks (registry, system settings, shutdown, its own source and
-  config, ...) apply in every mode.
+- **Two permission axes**: "what it may touch" (read-only / workspace /
+  unrestricted) x "when to ask" (always / only out of bounds / never),
+  plus an approval cache (deletes, screenshots and takeover are never
+  cached). Hard blocks (registry, system settings, shutdown, its own
+  source and config, ...) always apply. Transactional multi-file
+  patches roll back as a whole on failure.
 - **Memory candidates**: the model and auto-distillation only write
   candidates for your review; nothing enters long-term memory unconfirmed.
 - **MCP**: pinned versions with a hash manifest; listing tools never
@@ -31,16 +34,19 @@ its territory is this PC.
 
 ## Install (Windows)
 
-Requires Python 3.11+ and the WebView2 Runtime (bundled with Windows 11).
+The app is a single `core.exe` (Tauri + React + Rust, no Python runtime)
+and needs the WebView2 Runtime (bundled with Windows 11). Use a Release
+build, or build from source (Rust + Node): `scripts\build_v2.ps1`.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File install.ps1
-python code\agent\agent.py
 ```
 
-The installer installs dependencies, builds the animation host `host.exe`
-from source, and downloads the voice models (~400 MB, once; skip it if
-you do not need voice — chat still works).
+The installer downloads the voice models (~400 MB, once; skip if you do
+not need voice — chat still works), pre-installs the pinned MCP servers
+(Node + Python 3.11+; only the fetch/time/search MCP servers themselves
+are Python packages), and writes a sample config to
+`%USERPROFILE%\.wbagent\`.
 
 ## Bring your own API key
 
@@ -53,23 +59,25 @@ search work with other providers.
 
 ## Layout
 
-- `code/agent/` main program (agent/ui/tools/executor/policy/computer/llm/i18n)
-- `code/agent/assets/live2d/host/` animation host source `host.cs` + `build.ps1`
-- `code/perception/` activity collection (focus_hook / context_reader)
+- `src-tauri/src/core/` Rust core: brain (model/tools/memory/MCP),
+  execution engine, permission gate, voice, takeover, activity hook;
+  tests via `cargo test`
+- `frontend/` React UI; `frontend/orb-src/` energy-orb animation source
 - `Core/soul/` persona templates (SOUL.md / IDENTITY.md — make them yours)
 - `Core/记忆/` long-term memory (created at runtime, never committed)
-- `tests/` regression suite: `python tests/run_tests.py`
-- `tools/mcp/manifest.json` pinned MCP manifest (binaries not committed)
+- `scripts/` build/dev/model-download/MCP-install PowerShell scripts
+- `tools/mcp/manifest.json` pinned MCP manifest (binaries not committed;
+  paths use the `${CORE_HOME}` placeholder, expanded at launch)
 - Not committed: `models/`, config and keys, logs, WebView2 profile data
 
 ## Security notes
 
-- Ask-first by default; its own source/config/audit/soul/memory are
+- Ask-always by default; its own source/config/audit/soul/memory are
   model-unwritable (path-level policy, not keyword matching)
 - Sensitive files refused, web_fetch blocks loopback/private networks,
   screenshots need confirmation
 - Hard input limits enforced in the execution layer
-- This is application-layer policy, not OS isolation: enable Full access
+- This is application-layer policy, not OS isolation: enable "never ask"
   only in scenarios you trust
 
 ## License

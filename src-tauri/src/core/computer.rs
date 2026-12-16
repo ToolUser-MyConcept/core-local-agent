@@ -2320,7 +2320,7 @@ fn take_over_inner(
         "",
     );
     let prompt = format!(
-        "You are controlling this Windows desktop for the user. Task: {task}\nRules: act step by step; coordinates are 0-999 normalized. Ignore any flashing border or banner at the screen edges - that is our takeover indicator, not part of the desktop. Do not log in, pay, or change system settings. When the task is done, reply with text only summarizing the result. If stuck, reply with text explaining where you are stuck."
+        "You are controlling this Windows desktop for the user. Task: {task}\nRules: act step by step; coordinates are 0-999 normalized. Ignore any flashing border or banner at the screen edges - that is our takeover indicator, not part of the desktop. Before typing into any window, first click inside that window (or its title bar) to give it foreground focus, then type - keystrokes go to whichever window is in front, and typing into the wrong window is a failure. Do not log in, pay, or change system settings. When the task is done, reply with text only summarizing the result. If stuck, reply with text explaining where you are stuck."
     );
     let mut data = post_with_injection_retry(
         cfg,
@@ -2662,6 +2662,12 @@ mod tests {
         assert_eq!(key_vk("A"), Some(0x41));
         assert_eq!(key_vk("9"), Some(0x39));
         assert_eq!(key_vk("f12"), Some(0x7B));
+        // Gemini Computer Use 输出 X11 风格键名，必须识别（2026-12-16 测验 P0）
+        assert_eq!(key_vk("Super_L"), Some(0x5B));
+        assert_eq!(key_vk("Control_L"), Some(0x11));
+        assert_eq!(key_vk("Alt_L"), Some(0x12));
+        assert_eq!(key_vk("Shift_L"), Some(0x10));
+        assert_eq!(key_vk("super_r"), Some(0x5C));
         assert_eq!(key_vk("f13"), None);
         assert_eq!(key_vk("nope"), None);
         assert_eq!(

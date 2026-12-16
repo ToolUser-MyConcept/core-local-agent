@@ -8,5 +8,46 @@
   "sandbox_mode": "unrestricted",
   "approval_policy": "always",
   "hotkey": "Win+`",
-  "voice_hotkey": "Ctrl+Alt+V"
+  "voice_hotkey": "Ctrl+Alt+V",
+  "mcp_servers": {
+    "filesystem": {
+      "command": "node",
+      "args": [
+        "${CORE_HOME}\\tools\\mcp\\filesystem\\node_modules\\@modelcontextprotocol\\server-filesystem\\dist\\index.js",
+        "--confine-roots",
+        "${CORE_HOME}\\Core"
+      ],
+      "env": {},
+      "manifest_server": "filesystem"
+    },
+    "fetch": {
+      "command": "${CORE_HOME}\\tools\\mcp\\python\\.venv\\Scripts\\mcp-server-fetch.exe",
+      "args": [
+        "--no-readability-js"
+      ],
+      "env": {
+        "PYTHONIOENCODING": "utf-8"
+      },
+      "manifest_server": "fetch"
+    },
+    "time": {
+      "command": "${CORE_HOME}\\tools\\mcp\\python\\.venv\\Scripts\\mcp-server-time.exe",
+      "args": [
+        "--local-timezone",
+        "Asia/Shanghai"
+      ],
+      "env": {
+        "PYTHONIOENCODING": "utf-8"
+      },
+      "manifest_server": "time"
+    },
+    "search": {
+      "command": "${CORE_HOME}\\tools\\mcp\\python\\.venv\\Scripts\\duckduckgo-mcp-server.exe",
+      "args": [],
+      "env": {
+        "PYTHONIOENCODING": "utf-8"
+      },
+      "manifest_server": "search"
+    }
+  }
 }
