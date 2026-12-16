@@ -1,6 +1,6 @@
 [package]
 name = "core"
-version = "2.1.0"
+version = "2.2.0"
 edition = "2021"
 description = "Core — Local Agent (v2 Tauri shell)"
 license = "CC-BY-NC-4.0"

@@ -367,16 +367,10 @@ function Panel() {
       </header>
       <div className="battery-row" data-tauri-drag-region>
         <span title={state?.batteries?.mouse?.name ?? ""}>
-          🖱 {t("mouse_battery", lang)}{" "}
-          {state?.batteries?.mouse
-            ? `${state.batteries.mouse.percent}%`
-            : t("battery_unavailable", lang)}
+          🖱 {t("mouse_battery", lang)} {batteryText(state?.batteries?.mouse, lang)}
         </span>
         <span title={state?.batteries?.keyboard?.name ?? ""}>
-          ⌨ {t("keyboard_battery", lang)}{" "}
-          {state?.batteries?.keyboard
-            ? `${state.batteries.keyboard.percent}%`
-            : t("battery_unavailable", lang)}
+          ⌨ {t("keyboard_battery", lang)} {batteryText(state?.batteries?.keyboard, lang)}
         </span>
       </div>
       {view === "history" ? (
@@ -489,6 +483,17 @@ const EDGE_VOICES: [string, string][] = [
   ["zh-CN-shaanxi-XiaoniNeural", "晓妮 · 陕西话女声"],
 ];
 
+// 电量三态：有百分比 / 已连接但系统不报电量 / 暂未连接（外设没接）。
+// 旧版一律「不可用」，用户误以为接管能力不可用（2026-12-16 测验）。
+function batteryText(
+  b: { percent: number | null; status?: string } | null | undefined,
+  lang: Lang,
+): string {
+  if (b && typeof b.percent === "number") return `${b.percent}%`;
+  if (b?.status === "connected_no_battery") return t("battery_unknown", lang);
+  return t("battery_not_connected", lang);
+}
+
 function Settings() {
   const { state, setState, down, refresh } = useCoreState();
   const lang: Lang = state?.language ?? "zh";
@@ -579,6 +584,15 @@ function Settings() {
         <div>
           <h1>{t("settings_title", lang)}</h1>
           <p>{t("settings_sub", lang)}</p>
+          {state.version && (
+            <p className="note">
+              v{state.version}
+              {state.build_hash ? ` · ${state.build_hash}` : ""}
+              {state.build_time
+                ? ` · ${new Date(state.build_time * 1000).toLocaleString()}`
+                : ""}
+            </p>
+          )}
         </div>
         <button onClick={hideSelf}>×</button>
       </header>

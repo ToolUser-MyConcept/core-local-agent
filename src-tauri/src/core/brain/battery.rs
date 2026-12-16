@@ -22,7 +22,7 @@ pub fn batteries_cached() -> Value {
     }
     slot.1
         .clone()
-        .unwrap_or_else(|| json!({"mouse": null, "keyboard": null}))
+        .unwrap_or_else(|| json!({"mouse": {"percent": null, "name": "", "status": "not_connected"}, "keyboard": {"percent": null, "name": "", "status": "not_connected"}}))
 }
 
 /// {mouse: {percent, name} | null, keyboard: ...}
@@ -33,7 +33,7 @@ pub fn read_batteries() -> Value {
     }
     #[cfg(not(windows))]
     {
-        json!({"mouse": null, "keyboard": null})
+        json!({"mouse": {"percent": null, "name": "", "status": "not_connected"}, "keyboard": {"percent": null, "name": "", "status": "not_connected"}})
     }
 }
 
@@ -195,8 +195,11 @@ mod win {
     }
 
     pub fn read() -> Value {
-        let mut mouse: Value = Value::Null;
-        let mut keyboard: Value = Value::Null;
+        // 三态：有电量 / 已连接但不报电量 / 暂未连接。
+        // 只认带电量属性或蓝牙类外设——笔记本内置键盘/触控板
+        // 不算「外接鼠标键盘已连接」（2026-12-16 用户确认口径）。
+        let mut mouse: Value = json!({"percent": null, "name": "", "status": "not_connected"});
+        let mut keyboard: Value = json!({"percent": null, "name": "", "status": "not_connected"});
         unsafe {
             let set = SetupDiGetClassDevsW(
                 std::ptr::null(),
@@ -205,7 +208,7 @@ mod win {
                 DIGCF_PRESENT | DIGCF_ALLCLASSES,
             );
             if set == -1 {
-                return json!({"mouse": null, "keyboard": null});
+                return json!({"mouse": mouse, "keyboard": keyboard});
             }
             let mut idx = 0u32;
             loop {
@@ -219,24 +222,25 @@ mod win {
                     break;
                 }
                 idx += 1;
-                // 先读电量，没有电量的设备直接跳过（绝大多数）
-                let Some((ty, buf)) = prop_bytes(set, &mut data, &key_battery()) else {
-                    continue;
-                };
-                if ty != DEVPROP_TYPE_BYTE || buf.is_empty() || buf[0] > 100 {
-                    continue;
-                }
                 let class = prop_string(set, &mut data, &key_device(9));
+                let is_bluetooth = class.eq_ignore_ascii_case("bluetooth");
+                let battery = prop_bytes(set, &mut data, &key_battery())
+                    .filter(|(ty, buf)| *ty == DEVPROP_TYPE_BYTE && !buf.is_empty() && buf[0] <= 100)
+                    .map(|(_, buf)| buf[0]);
+                if battery.is_none() && !is_bluetooth {
+                    continue;
+                }
                 let name = prop_string(set, &mut data, &key_device(14));
-                let entry = json!({"percent": buf[0], "name": name});
-                match classify(&class, &name) {
-                    Some("mouse") if mouse.is_null() => mouse = entry,
-                    Some("keyboard") if keyboard.is_null() => keyboard = entry,
-                    _ => {}
+                let Some(kind) = classify(&class, &name) else { continue };
+                let slot = if kind == "mouse" { &mut mouse } else { &mut keyboard };
+                // 有电量的优先覆盖「已连接无电量」占位
+                if slot["percent"].is_number() {
+                    continue;
                 }
-                if !mouse.is_null() && !keyboard.is_null() {
-                    break;
-                }
+                *slot = match battery {
+                    Some(p) => json!({"percent": p, "name": name, "status": "ok"}),
+                    None => json!({"percent": null, "name": name, "status": "connected_no_battery"}),
+                };
             }
             SetupDiDestroyDeviceInfoList(set);
         }

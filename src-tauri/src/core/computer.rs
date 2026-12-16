@@ -2249,7 +2249,13 @@ pub fn take_over(task: &str, cfg: &Value, approve: Option<&dyn Fn(&str) -> bool>
     LAST_USER_INPUT_MS.store(0, Ordering::SeqCst);
     SUPPRESS_UNTIL_MS.store(now_ms() + 1000, Ordering::SeqCst);
     let guard = TakeoverGuard { _lock: lock };
-    let result = take_over_inner(task, &cfg, &mode, approve, &mut log);
+    let mut outcome = TakeoverOutcome::default();
+    let result = take_over_inner(task, &cfg, &mode, approve, &mut log, &mut outcome);
+    // 异常终止（503/拒绝/急停/步数上限）且已动过桌面：清理自己
+    // 打开的开始菜单/搜索框等残留界面，并如实报告（2026-12-16 测验）。
+    if outcome.executed > 0 && (result.is_err() || outcome.abnormal) {
+        cleanup_desktop(&mut log);
+    }
     drop(guard);
     match result {
         Ok(()) => {
@@ -2264,9 +2270,33 @@ pub fn take_over(task: &str, cfg: &Value, approve: Option<&dyn Fn(&str) -> bool>
         }
         Err(e) => {
             audit("computer_takeover", task, &mode, "error", &e);
-            format!("接管失败: {e}\n已执行:\n{}", log.join("\n"))
+            format!("接管失败: {e}\n已完成的步骤与清理结果:\n{}", log.join("\n"))
         }
     }
+}
+
+#[derive(Default)]
+struct TakeoverOutcome {
+    executed: usize,
+    abnormal: bool,
+}
+
+/// 异常终止后关掉接管自己打开的开始菜单/搜索/临时菜单：
+/// 连按两次 Esc（间隔留动画），不关任何应用窗口。
+fn cleanup_desktop(log: &mut Vec<String>) {
+    let mut ok = true;
+    for _ in 0..2 {
+        if execute_action("press_key", &json!({"key": "escape"})).is_err() {
+            ok = false;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(350));
+    }
+    log.push(if ok {
+        "清理：已按 Esc 关闭接管打开的开始菜单/搜索框等临时界面；若仍有残留窗口，请手动关闭。".into()
+    } else {
+        "清理失败：未能自动关闭临时界面，开始菜单/搜索框可能仍停留在中间状态，请手动按 Esc 关闭。".into()
+    });
 }
 
 fn take_over_inner(
@@ -2275,6 +2305,7 @@ fn take_over_inner(
     mode: &str,
     approve: Option<&dyn Fn(&str) -> bool>,
     log: &mut Vec<String>,
+    outcome: &mut TakeoverOutcome,
 ) -> Result<(), String> {
     let steps = max_steps(cfg);
     let model = model_name(cfg);
@@ -2335,6 +2366,7 @@ fn take_over_inner(
             let mut ack = false;
             if decision.as_deref() == Some("blocked") {
                 log.push(format!("模型安全策略拦截了动作（{desc}），已停下。"));
+                outcome.abnormal = true;
                 audit("computer_action", &desc, mode, "blocked", "");
                 stop = true;
                 break;
@@ -2342,6 +2374,7 @@ fn take_over_inner(
             if need_ask(mode, &name, decision.as_deref()) {
                 let Some(approve) = approve else {
                     log.push(format!("需要用户确认但没有确认界面，已停下：{desc}"));
+                    outcome.abnormal = true;
                     stop = true;
                     break;
                 };
@@ -2360,6 +2393,7 @@ fn take_over_inner(
                 );
                 if !ok {
                     log.push(format!("用户拒绝了动作：{desc}。已终止接管。"));
+                    outcome.abnormal = true;
                     stop = true;
                     break;
                 }
@@ -2371,6 +2405,9 @@ fn take_over_inner(
                 break;
             }
             let err = execute_action(&name, &args).err();
+            if err.is_none() {
+                outcome.executed += 1;
+            }
             audit(
                 "computer_action",
                 &desc,
@@ -2411,9 +2448,11 @@ fn take_over_inner(
             results.push(fr);
         }
         if stop {
+            outcome.abnormal = true;
             break;
         }
         if step == steps {
+            outcome.abnormal = true;
             log.push(format!(
                 "已达单任务步数上限 {steps} 步，停下汇报（防打转烧额度）。"
             ));
