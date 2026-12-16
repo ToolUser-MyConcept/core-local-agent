@@ -187,11 +187,26 @@ pub fn adaptive_gain(prev: f32, frame_rms: f32, speaking: bool) -> f32 {
         if desired > prev {
             desired.min(prev * 3.0 + 1.0)
         } else {
-            desired.max(prev * 0.995)
+            // 快速释放：WASAPI 电平正常时静默攒出的高增益若慢降（旧 0.995/帧
+            // 需约 20 秒），人声会被削波成方波、VAD 判不出（2026-12-16 实测
+            // rms=0.15 gain=232 speech_frames=0）。0.85/帧约 0.5 秒降到个位。
+            desired.max(prev * 0.85)
         }
     } else {
         (prev * 0.999).max(1.0)
     }
+}
+
+/// 喂 VAD/ASR 前限幅：增益再高也不许削波。按帧峰值把有效增益压到
+/// 峰值 ≤0.95，保住波形（削波方波会被 Silero VAD 判为非人声）。
+pub fn feed_frame(frame: &[f32], gain: f32) -> Vec<f32> {
+    let p = peak(frame);
+    let eff = if p > 0.0 {
+        gain.min(0.95 / p)
+    } else {
+        gain
+    };
+    frame.iter().map(|s| (s * eff).clamp(-1.0, 1.0)).collect()
 }
 
 /// 线性插值重采样（与 Python np.interp 同口径）。
@@ -1346,10 +1361,7 @@ mod win {
                 stat_max_peak = stat_max_peak.max(peak(&frame));
                 let speaking = shared.speaking.load(Ordering::SeqCst);
                 gain = adaptive_gain(gain, frame_rms, speaking);
-                let feed: Vec<f32> = frame
-                    .iter()
-                    .map(|s| (s * gain).clamp(-1.0, 1.0))
-                    .collect();
+                let feed = feed_frame(&frame, gain);
                 let detected = {
                     let vad = models.vad.lock().unwrap();
                     vad.accept_waveform(&feed);
@@ -1986,6 +1998,19 @@ mod tests {
         // 播放期不调整；正常电平增益回落向 1
         assert_eq!(adaptive_gain(50.0, 0.1, true), 50.0);
         assert!(adaptive_gain(50.0, 0.1, false) < 50.0);
+        // 正常电平人声 + 静默攒出的高增益：半秒内降到个位，不再长期削波
+        let mut g = 232.0f32;
+        for _ in 0..16 {
+            g = adaptive_gain(g, 0.15, false);
+        }
+        assert!(g < 20.0, "gain still {g}");
+        // 限幅：高增益喂大电平帧，峰值不超 0.95 且波形比例保留
+        let feed = feed_frame(&[0.3, -0.15, 0.06], 232.0);
+        assert!(peak(&feed) <= 0.95 + 1e-6);
+        assert!((feed[1] / feed[0] + 0.5).abs() < 1e-6);
+        // 小电平帧仍吃满增益
+        let quiet = feed_frame(&[0.0001, -0.00005], 100.0);
+        assert!((quiet[0] - 0.01).abs() < 1e-6);
 
         let mut b = BargeDetector::default();
         // 未武装不打断
