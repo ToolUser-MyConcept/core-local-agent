@@ -20,7 +20,7 @@ def _limits(cfg):
     return {
         "minute": max(1, int(cfg.get("llm_budget_per_minute", 15))),
         "day": max(1, int(cfg.get("llm_budget_per_day", 450))),
-        "background_day": max(0, int(cfg.get("llm_background_budget_per_day", 20))),
+        "background_day": max(0, int(cfg.get("llm_background_budget_per_day", 50))),
         "reserve": max(0, int(cfg.get("llm_user_reserve_per_day", 50))),
     }
 

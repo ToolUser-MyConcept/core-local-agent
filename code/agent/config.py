@@ -48,7 +48,7 @@ DEFAULTS = {
     "activity_retention_days": 7,         # 窗口活动保留天数
     "llm_budget_per_minute": 15,          # 本机请求预算熔断（实际 HTTP 尝试计数）
     "llm_budget_per_day": 450,
-    "llm_background_budget_per_day": 20,  # 后台提炼上限，不挤占用户任务
+    "llm_background_budget_per_day": 50,  # 后台提炼上限，不挤占用户任务
     "llm_user_reserve_per_day": 50,
 }
 

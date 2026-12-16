@@ -101,7 +101,7 @@ pub fn config_defaults(repo_root: &Path) -> Map<String, Value> {
     put("activity_retention_days", json!(7));
     put("llm_budget_per_minute", json!(15));
     put("llm_budget_per_day", json!(450));
-    put("llm_background_budget_per_day", json!(20));
+    put("llm_background_budget_per_day", json!(50));
     put("llm_user_reserve_per_day", json!(50));
     let _ = repo_root;
     m
@@ -205,7 +205,7 @@ fn budget_limits(cfg: &Map<String, Value>) -> (i64, i64, i64, i64) {
     (
         cfg_i64(cfg, "llm_budget_per_minute", 15).max(1),
         cfg_i64(cfg, "llm_budget_per_day", 450).max(1),
-        cfg_i64(cfg, "llm_background_budget_per_day", 20).max(0),
+        cfg_i64(cfg, "llm_background_budget_per_day", 50).max(0),
         cfg_i64(cfg, "llm_user_reserve_per_day", 50).max(0),
     )
 }
