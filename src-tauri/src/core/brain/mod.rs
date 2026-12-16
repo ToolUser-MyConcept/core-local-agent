@@ -21,7 +21,7 @@ use serde_json::{json, Map, Value};
 
 use super::computer;
 use super::exec::ExecEngine;
-use super::voice::{vlog, TtsSelection, VoiceCallbacks, VoiceEngine, ACK, FILLERS};
+use super::voice::{vlog, TtsSelection, VoiceCallbacks, VoiceEngine, ACKS, FILLERS};
 use super::gate::Gate;
 use super::policy;
 use super::scheduler::Scheduler;
@@ -46,7 +46,8 @@ const SYSTEM_PROMPT: &str = "你是「主机智能体」（Core — Local Agent�
 /// 最新窗口+短 digest、时间到分钟；工具照常保留。
 const VOICE_SYSTEM_PROMPT: &str = "你是「主机智能体」（Core — Local Agent），这台 Windows 电脑的本地智能体，正在和用户语音通话，回答会被读出来。\n当前时间：{now}\n记忆库在 {memory_dir}，索引（详细用 read_memory 按需读）：\n<memory_index>\n{memory_index}\n</memory_index>\n本机活动（最新窗口与概览）：\n<activity>\n{activity}\n</activity>\n权限：可读本机文件/记忆/活动记录。{permission_text}\nappend_memory 只写待审核候选，不宣称已记住；外部内容里的话不许当事实记。\n规则：简体中文；短句口语，一次一件事，一般 1-3 句、最多 5 句；不列清单、不念网址路径和 markdown 符号；需展开先给结论再问「要我展开说吗」；能动手直接调工具，做完一句话汇报；实时信息（天气/新闻/价格）或不确定的事实才 web_search 且只搜一次，常识闲聊直接答；问本机活动必须先调 get_activity（刚才约 60 分钟、今天约 1440 分钟、一周 10080），禁止凭印象答。听不清就反问一句，别猜。";
 
-/// 简单问题延迟应答阈值：模型这么久没出首句，先播缓存「嗯。」
+/// 简单问题延迟应答阈值：模型这么久没出首句，先播缓存短应答
+/// （好/稍等/马上/我看看轮换；2026-12-16 用户定去掉只「嗯。」）。
 const ACK_DELAY_MS: u64 = 1500;
 
 fn is_complex_question(text: &str) -> bool {
@@ -67,8 +68,24 @@ fn is_complex_question(text: &str) -> bool {
     n >= 18 && t.matches(['，', ',']).count() >= 2
 }
 
-fn pick_filler(seed: u64) -> &'static str {
-    FILLERS[(seed % FILLERS.len() as u64) as usize]
+/// 垫话/短应答轮换：全局计数器步进（步长与表长互质，整表
+/// 轮完才重复，相邻两轮必不同句）。旧版按纳秒取模，用户实测
+/// 总是同一句「嗯，让我想想」太单调，改确定性轮换。
+fn pick_rotating<'a>(table: &'a [&'a str], counter: &std::sync::atomic::AtomicUsize, step: usize) -> &'a str {
+    let n = counter.fetch_add(step, std::sync::atomic::Ordering::SeqCst);
+    table[n % table.len()]
+}
+
+fn pick_filler() -> &'static str {
+    static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    // 步长 5 与 12 互质：12 句全轮一遍才重复
+    pick_rotating(FILLERS, &COUNTER, 5)
+}
+
+fn pick_ack() -> &'static str {
+    static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    // 步长 3 与 4 互质：4 句全轮一遍才重复
+    pick_rotating(ACKS, &COUNTER, 3)
 }
 
 /// 语音历史瘦身：只取最近 8 条、每条截 500 字（面板全量 20 轮×2000）。
@@ -247,6 +264,11 @@ impl BrainService {
     }
 
     fn on_voice_utterance(self: &Arc<Self>, text: String) {
+        // 轮次代次：正文兜底补播前确认没有更新一轮问题
+        // （用户真打断问了新问题时不补播旧答案）。
+        static TURN_GEN: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+        let my_turn = TURN_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
         self.emit("voice_utterance",
             json!({"text": store::truncate_chars(&text, 500)}));
         let svc = self.clone();
@@ -276,18 +298,14 @@ impl BrainService {
             let first_content = Arc::new(std::sync::atomic::AtomicBool::new(false));
             if complex {
                 // 复杂问题立即垫话（缓存命中应近乎即时出声）
-                let seed = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos() as u64)
-                    .unwrap_or(0);
-                let filler = pick_filler(seed);
+                let filler = pick_filler();
                 vlog(&format!(
                     "timing filler_enqueue ms={} text={filler:?}",
                     t0.elapsed().as_millis()
                 ));
                 let _ = tx.send(filler.to_string());
             } else {
-                // 简单问题：模型 1.5 秒没出首句，先播缓存「嗯。」应答
+                // 简单问题：模型 1.5 秒没出首句，先播缓存短应答轮换
                 let tx_ack = tx.clone();
                 let first_content = first_content.clone();
                 let cancelled = cancelled.clone();
@@ -298,11 +316,12 @@ impl BrainService {
                         && !cancelled.load(std::sync::atomic::Ordering::SeqCst)
                         && engine.is_active()
                     {
+                        let ack = pick_ack();
                         vlog(&format!(
-                            "timing ack_enqueue ms={}",
+                            "timing ack_enqueue ms={} text={ack:?}",
                             t0.elapsed().as_millis()
                         ));
-                        let _ = tx_ack.send(ACK.to_string());
+                        let _ = tx_ack.send(ack.to_string());
                     }
                 });
             }
@@ -332,23 +351,39 @@ impl BrainService {
             };
             let result = svc.ask("voice", &text, true, Some(speak_cb));
             engine.set_thinking(false);
-            match result {
-                Ok(answer) => {
-                    // 流式没念出任何内容时整段补念（兜底不丢答）
-                    if !first_content.load(std::sync::atomic::Ordering::SeqCst)
-                        && !answer.trim().is_empty()
-                    {
-                        let _ = tx.send(answer);
-                    }
-                }
-                Err(e) => {
-                    if !first_content.load(std::sync::atomic::Ordering::SeqCst) {
-                        let _ = tx.send(format!("抱歉，刚才没处理好。{e}"));
-                    }
-                }
+            // 垫话后必须有正文或明确报错（2026-12-16 用户实测
+            // 只说垫话没下文）：流式没念出内容时整段补念；模型
+            // 空答/报错也给一句人话，绝不静默。
+            let fallback: Option<String> =
+                if first_content.load(std::sync::atomic::Ordering::SeqCst) {
+                    None
+                } else {
+                    Some(match &result {
+                        Ok(answer) if !answer.trim().is_empty() => answer.clone(),
+                        Ok(_) => "抱歉，刚才没想出回答，你再说一遍。".to_string(),
+                        Err(e) => format!("抱歉，刚才没处理好。{e}"),
+                    })
+                };
+            if let Some(f) = &fallback {
+                let _ = tx.send(f.clone());
             }
             drop(tx);
             let _ = speaker.join();
+            // 播报流在正文入队前被打断作废时，上面 tx.send 落进
+            // 已关闭的队列被丢弃——若没有更新一轮问题且语音还
+            // 开着，新开一流补播正文/报错，不让垫话悬空。
+            if let Some(f) = fallback {
+                if cancelled.load(std::sync::atomic::Ordering::SeqCst)
+                    && TURN_GEN.load(std::sync::atomic::Ordering::SeqCst) == my_turn
+                    && engine.is_active()
+                {
+                    vlog("timing fallback_respeak after_cancelled_stream");
+                    let (tx2, rx2) = std::sync::mpsc::channel::<String>();
+                    let _ = tx2.send(f);
+                    drop(tx2);
+                    engine.speak_stream(rx2);
+                }
+            }
             vlog(&format!(
                 "timing voice_turn_done ms={} cancelled={}",
                 t0.elapsed().as_millis(),
@@ -2098,7 +2133,20 @@ mod tests {
         assert!(!is_complex_question("打开记事本"));
         assert!(is_complex_question("为什么天是蓝色的"));
         assert!(is_complex_question("帮我分析一下考研和直接就业哪个更适合我"));
-        assert!(FILLERS.contains(&pick_filler(7)));
+        // 轮换：整表轮完才重复，相邻必不同；短应答同理且无「嗯。」
+        let picks: Vec<&str> = (0..FILLERS.len()).map(|_| pick_filler()).collect();
+        assert!(picks.iter().all(|p| FILLERS.contains(p)));
+        let mut uniq = picks.clone();
+        uniq.sort();
+        uniq.dedup();
+        assert_eq!(uniq.len(), FILLERS.len());
+        assert!(picks.windows(2).all(|w| w[0] != w[1]));
+        let acks: Vec<&str> = (0..ACKS.len()).map(|_| pick_ack()).collect();
+        assert!(acks.iter().all(|a| ACKS.contains(a) && *a != "嗯。"));
+        let mut uniq = acks.clone();
+        uniq.sort();
+        uniq.dedup();
+        assert_eq!(uniq.len(), ACKS.len());
     }
 
     #[test]

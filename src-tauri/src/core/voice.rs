@@ -60,15 +60,25 @@ pub const EDGE_VOICES: &[&str] = &[
 ];
 
 /// 复杂问题垫话（brain 与预热共用同一份常量，保证缓存键一致）。
+/// 2026-12-16 用户定：扩充多句轮换不重复，去掉「嗯」开头
+/// （一直嗯太烦）；brain 侧计数器步进轮换，相邻两轮必不同句。
 pub const FILLERS: &[&str] = &[
-    "嗯，让我想想。",
+    "让我想想。",
     "让我捋一下思路。",
-    "呃，等我思考一下。",
-    "嗯，这个我琢磨一下。",
+    "等我思考一下。",
+    "这个问题有点意思。",
+    "我组织一下语言。",
+    "我琢磨一下怎么说。",
     "稍等，我想想怎么说。",
+    "让我想一想啊。",
+    "这个得想想。",
+    "我理一下头绪。",
+    "等一下，我想想。",
+    "容我想想。",
 ];
 /// 简单问题模型迟迟不出首句时的延迟应答（走缓存，近乎即时）。
-pub const ACK: &str = "嗯。";
+/// 2026-12-16 用户定：去掉只回复「嗯。」（太烦），换自然短应答轮换。
+pub const ACKS: &[&str] = &["好。", "稍等。", "马上。", "我看看。"];
 /// TTS 磁盘缓存只收短句（垫话/应答/短答），长句不占盘。
 pub const TTS_CACHE_MAX_CHARS: usize = 30;
 
@@ -537,9 +547,14 @@ pub fn mic_score(name: &str) -> Option<i32> {
     Some(score)
 }
 
-/// 打断检测状态机（与 Python 版同门限）：播放中且已武装时，
-/// VAD 判人声且电平明显高于回声基线持续 9 帧（约 0.3 秒）才打断；
-/// 非人声帧更新回声基线滑动估计。
+/// 打断检测状态机：播放中且已武装时，VAD 判人声且电平明显
+/// 高于回声基线持续 12 帧（约 0.4 秒）才打断；低于门限的帧
+/// 更新回声基线滑动估计。
+/// 2026-12-16 实测根因：旧门限 0.0006 是 Python 弱麦时代的，
+/// WASAPI 下自家播报回声 rms 约 0.003~0.005 就超门限，垫话
+/// 播完等正文时回声把整队打断作废（speak_stream_done ok=false、
+/// 正文永不入队，用户只听垫话没下文）。真人声 rms 约 0.1，
+/// 与回声差 20 倍以上，门限抬到 0.02 且须超基线 5 倍。
 #[derive(Default)]
 pub struct BargeDetector {
     pub speech_run: u32,
@@ -552,9 +567,9 @@ impl BargeDetector {
         if !(speaking && armed) {
             return false;
         }
-        if detected && frame_rms > 0.0006f32.max(self.echo_rms * 3.0) {
+        if detected && frame_rms > 0.02f32.max(self.echo_rms * 5.0) {
             self.speech_run += 1;
-            if self.speech_run >= 9 {
+            if self.speech_run >= 12 {
                 self.speech_run = 0;
                 return true;
             }
@@ -1200,10 +1215,10 @@ impl VoiceEngine {
                 .spawn(move || {
                     let t0 = Instant::now();
                     let sel = shared.selection.lock().unwrap().clone();
-                    // 预热串行约 15 秒后台热完，ACK 第一句约
-                    // 2.5 秒先入缓存（并发 edge 未验证，不冒进）。
-                    // ACK 最先热（简单问题延迟应答靠它），垫话随后
-                    let texts: Vec<&str> = [ACK].into_iter().chain(FILLERS.iter().copied()).collect();
+                    // 预热串行后台热完。短应答最先热（简单问题
+                    // 延迟应答靠它），复杂垫话随后；全部走缓存。
+                    let texts: Vec<&str> =
+                        ACKS.iter().chain(FILLERS.iter()).copied().collect();
                     // edge 握手偶发超时：预热中首句 edge 失败后，
                     // 其余句直接走离线入缓存，不逐句白等 edge 超时
                     // （缓存按实际引擎存，播报时先查缓存直接命中）。
@@ -1711,6 +1726,10 @@ mod win {
                     detected,
                     frame_rms,
                 ) {
+                    vlog(&format!(
+                        "timing barge_in rms={frame_rms:.4} echo={:.4}",
+                        barge.echo_rms
+                    ));
                     shared.play_stop.store(true, Ordering::SeqCst);
                     shared.play_buf.lock().unwrap().clear();
                     (shared.callbacks.on_state)("listening");
@@ -2504,14 +2523,15 @@ mod tests {
         for _ in 0..20 {
             assert!(!b.update(true, false, true, 0.05));
         }
-        // 回声电平（低于门限）不打断，只抬基线
-        for _ in 0..20 {
-            assert!(!b.update(true, true, true, 0.0001));
+        // 自家播报回声电平（实测 rms 0.003~0.005）永不打断，
+        // 只抬基线——旧门限 0.0006 在此误触发整队作废
+        for _ in 0..200 {
+            assert!(!b.update(true, true, true, 0.005));
         }
-        // 持续人声 9 帧打断
+        // 持续真人声（rms 约 0.1）12 帧打断
         let mut fired = false;
-        for _ in 0..9 {
-            fired = b.update(true, true, true, 0.05);
+        for _ in 0..12 {
+            fired = b.update(true, true, true, 0.1);
         }
         assert!(fired);
     }
@@ -2648,7 +2668,10 @@ mod tests {
         let sel = TtsSelection::default();
         // 垫话/应答都在缓存长度内，长句不缓存
         assert!(FILLERS.iter().all(|f| tts_cacheable(f)));
-        assert!(tts_cacheable(ACK));
+        assert!(ACKS.iter().all(|a| tts_cacheable(a)));
+        // 用户定：垫话/应答不再出现只「嗯」的应答，垫话不以嗯开头
+        assert!(!ACKS.contains(&"嗯。"));
+        assert!(FILLERS.iter().all(|f| !f.starts_with('嗯')));
         assert!(tts_cacheable(&"甲".repeat(30)));
         assert!(!tts_cacheable(&"甲".repeat(31)));
         assert!(!tts_cacheable("  "));
