@@ -1,0 +1,48 @@
+# CI：Windows 上前端构建 + Rust 单测。push / PR 触发。
+# 供应链：actions 全部钉死 commit SHA（注释为对应大版本标签，2026-12-16 核对）；
+# 前端 npm ci 按 package-lock.json，Rust cargo test --locked 按 src-tauri/Cargo.lock，
+# 两边都不允许锁文件漂移。sherpa-onnx 构建需联网下载预编译库，CI 默认可联网。
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      # 前端先构建：src-tauri 的 custom-protocol 特性在编译期把
+      # frontend/dist 内嵌进二进制，dist 不存在 cargo test 会失败。
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Frontend build (npm ci + build)
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: src-tauri
+
+      - name: Rust tests (cargo test --locked)
+        working-directory: src-tauri
+        run: cargo test --locked
