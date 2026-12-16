@@ -95,9 +95,9 @@ fn service_post(info: &ServiceInfo, path: &str) {
 }
 
 /// 快捷键状态机（用户 2026-12-15 定逻辑，2026-12-16 改键位）：
-/// 面板键 Win+`、语音键 Win+B（避开 Muse 官方 Ctrl+Alt+Space）。
-/// 未唤醒: `→面板, B→语音；面板: B→语音, `→未唤醒；
-/// 语音: B→未唤醒, `→面板。旧 Ctrl+Alt+Space / Ctrl+Alt+V 全部移除。
+/// 面板键 Win+`（避开 Muse 官方 Ctrl+Alt+Space）、语音键保持 Ctrl+Alt+V。
+/// 未唤醒: Win+`→面板, Ctrl+Alt+V→语音；面板: Ctrl+Alt+V→语音, Win+`→未唤醒；
+/// 语音: Ctrl+Alt+V→未唤醒, Win+`→面板。旧面板键 Ctrl+Alt+Space 移除。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum UiState {
     Hidden,
@@ -309,7 +309,7 @@ fn hotkey_log(msg: &str) {
 fn shortcut_pair() -> (Shortcut, Shortcut) {
     (
         Shortcut::new(Some(Modifiers::SUPER), Code::Backquote),
-        Shortcut::new(Some(Modifiers::SUPER), Code::KeyB),
+        Shortcut::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyV),
     )
 }
 
@@ -328,7 +328,7 @@ fn spawn_shortcut_guard(app: AppHandle) {
             }
             let gs = app.global_shortcut();
             let mut all_registered = true;
-            for (name, key) in [("panel Win+`", panel_key), ("voice Win+B", voice_key)] {
+            for (name, key) in [("panel Win+`", panel_key), ("voice Ctrl+Alt+V", voice_key)] {
                 if !gs.is_registered(key) {
                     all_registered = false;
                     match gs.register(key) {
@@ -755,7 +755,7 @@ pub fn run() {
         engine.stop();
         return;
     }
-    // 状态机：Win+` 面板侧、Win+B 语音侧（见 next_state）
+    // 状态机：Win+` 面板侧、Ctrl+Alt+V 语音侧（见 next_state）
     let (panel_key, voice_key) = shortcut_pair();
     let app = tauri::Builder::default()
         .manage(ShellState::default())

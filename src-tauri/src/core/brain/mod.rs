@@ -440,7 +440,7 @@ impl BrainService {
             "tts_voice": store::cfg_str(&cfg, "tts_voice"),
             "tts_offline_voice": store::cfg_str(&cfg, "tts_offline_voice"),
             "hotkey": match store::cfg_str(&cfg, "hotkey").as_str() { "" | "Ctrl+Alt+Space" => "Win+`".to_string(), v => v.to_string() },
-            "voice_hotkey": match store::cfg_str(&cfg, "voice_hotkey").as_str() { "" | "Ctrl+Alt+V" => "Win+B".to_string(), v => v.to_string() },
+            "voice_hotkey": match store::cfg_str(&cfg, "voice_hotkey").as_str() { "" | "Win+B" => "Ctrl+Alt+V".to_string(), v => v.to_string() },
             "budget": store::budget_snapshot(&self.paths, &cfg),
             "retention_text": store::RETENTION_TEXT,
             "perception": perception,
@@ -1727,7 +1727,7 @@ mod tests {
         assert_eq!(state["has_key"], true);
         assert!(state.get("api_key").is_none());
         assert_eq!(state["hotkey"], "Win+`");
-        assert_eq!(state["voice_hotkey"], "Win+B");
+        assert_eq!(state["voice_hotkey"], "Ctrl+Alt+V");
         // 设置白名单：未知键忽略、非法值 400
         let (code, state) = svc
             .handle(

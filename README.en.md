@@ -12,9 +12,9 @@ its territory is this PC.
 - **Panel**: summon with a hotkey (default Win+`); chat, history,
   settings. Interface language 中文 / English switchable in Settings
   (default Chinese, applies immediately).
-- **Voice call**: Win+B opens a circular voice window; offline SenseVoice
+- **Voice call**: Ctrl+Alt+V opens a circular voice window; offline SenseVoice
   recognition + Silero VAD, neural TTS with local Matcha fallback,
-  barge-in supported. Exit with Win+B / Win+` or the
+  barge-in supported. Exit with Ctrl+Alt+V / Win+` or the
   hover-revealed X.
 - **Screen takeover**: Gemini Computer Use screenshot understanding plus
   mouse/keyboard control, blue breathing halo, pauses when you grab the
