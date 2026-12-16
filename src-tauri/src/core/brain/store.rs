@@ -78,8 +78,8 @@ pub fn config_defaults(repo_root: &Path) -> Map<String, Value> {
     put("api_key", json!(""));
     put("model", json!(""));
     put("base_url", json!(""));
-    put("hotkey", json!("Ctrl+Alt+Space"));
-    put("voice_hotkey", json!("Ctrl+Alt+V"));
+    put("hotkey", json!("Win+`"));
+    put("voice_hotkey", json!("Win+B"));
     put("asr_endpoint", json!("https://api.deepseek.com/v1/tools/asr"));
     put("context_minutes", json!(60));
     put("max_tool_rounds", json!(6));

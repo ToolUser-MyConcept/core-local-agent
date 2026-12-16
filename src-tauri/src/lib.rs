@@ -94,9 +94,10 @@ fn service_post(info: &ServiceInfo, path: &str) {
     }
 }
 
-/// 快捷键状态机（用户 2026-12-15 定，严格按状态）：
-/// 未唤醒: Space→面板, V→语音；面板: V→语音, Space→未唤醒；
-/// 语音: V→未唤醒, Space→面板。Ctrl+Alt+C 已移除，避免第三入口破坏状态。
+/// 快捷键状态机（用户 2026-12-15 定逻辑，2026-12-16 改键位）：
+/// 面板键 Win+`、语音键 Win+B（避开 Muse 官方 Ctrl+Alt+Space）。
+/// 未唤醒: `→面板, B→语音；面板: B→语音, `→未唤醒；
+/// 语音: B→未唤醒, `→面板。旧 Ctrl+Alt+Space / Ctrl+Alt+V 全部移除。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum UiState {
     Hidden,
@@ -106,18 +107,18 @@ enum UiState {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ShortcutKey {
-    Space,
-    V,
+    Panel,
+    Voice,
 }
 
 fn next_state(state: UiState, key: ShortcutKey) -> UiState {
     match (state, key) {
-        (UiState::Hidden, ShortcutKey::Space) => UiState::Panel,
-        (UiState::Hidden, ShortcutKey::V) => UiState::Voice,
-        (UiState::Panel, ShortcutKey::V) => UiState::Voice,
-        (UiState::Panel, ShortcutKey::Space) => UiState::Hidden,
-        (UiState::Voice, ShortcutKey::V) => UiState::Hidden,
-        (UiState::Voice, ShortcutKey::Space) => UiState::Panel,
+        (UiState::Hidden, ShortcutKey::Panel) => UiState::Panel,
+        (UiState::Hidden, ShortcutKey::Voice) => UiState::Voice,
+        (UiState::Panel, ShortcutKey::Voice) => UiState::Voice,
+        (UiState::Panel, ShortcutKey::Panel) => UiState::Hidden,
+        (UiState::Voice, ShortcutKey::Voice) => UiState::Hidden,
+        (UiState::Voice, ShortcutKey::Panel) => UiState::Panel,
     }
 }
 
@@ -307,8 +308,8 @@ fn hotkey_log(msg: &str) {
 
 fn shortcut_pair() -> (Shortcut, Shortcut) {
     (
-        Shortcut::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::Space),
-        Shortcut::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyV),
+        Shortcut::new(Some(Modifiers::SUPER), Code::Backquote),
+        Shortcut::new(Some(Modifiers::SUPER), Code::KeyB),
     )
 }
 
@@ -319,7 +320,7 @@ fn shortcut_pair() -> (Shortcut, Shortcut) {
 /// 失败只记一次日志，恢复时再记。
 fn spawn_shortcut_guard(app: AppHandle) {
     std::thread::spawn(move || {
-        let (space_key, v_key) = shortcut_pair();
+        let (panel_key, voice_key) = shortcut_pair();
         let mut fail_logged = false;
         loop {
             if app.state::<ShellState>().exiting.load(Ordering::SeqCst) {
@@ -327,7 +328,7 @@ fn spawn_shortcut_guard(app: AppHandle) {
             }
             let gs = app.global_shortcut();
             let mut all_registered = true;
-            for (name, key) in [("space", space_key), ("v", v_key)] {
+            for (name, key) in [("panel Win+`", panel_key), ("voice Win+B", voice_key)] {
                 if !gs.is_registered(key) {
                     all_registered = false;
                     match gs.register(key) {
@@ -362,33 +363,33 @@ mod shortcut_state_tests {
     use super::{next_state, ShortcutKey, UiState};
 
     #[test]
-    fn hidden_space_shows_panel() {
-        assert_eq!(next_state(UiState::Hidden, ShortcutKey::Space), UiState::Panel);
+    fn hidden_panel_key_shows_panel() {
+        assert_eq!(next_state(UiState::Hidden, ShortcutKey::Panel), UiState::Panel);
     }
 
     #[test]
-    fn hidden_v_shows_voice() {
-        assert_eq!(next_state(UiState::Hidden, ShortcutKey::V), UiState::Voice);
+    fn hidden_voice_key_shows_voice() {
+        assert_eq!(next_state(UiState::Hidden, ShortcutKey::Voice), UiState::Voice);
     }
 
     #[test]
-    fn panel_v_switches_to_voice() {
-        assert_eq!(next_state(UiState::Panel, ShortcutKey::V), UiState::Voice);
+    fn panel_voice_key_switches_to_voice() {
+        assert_eq!(next_state(UiState::Panel, ShortcutKey::Voice), UiState::Voice);
     }
 
     #[test]
-    fn panel_space_hides() {
-        assert_eq!(next_state(UiState::Panel, ShortcutKey::Space), UiState::Hidden);
+    fn panel_panel_key_hides() {
+        assert_eq!(next_state(UiState::Panel, ShortcutKey::Panel), UiState::Hidden);
     }
 
     #[test]
-    fn voice_v_hides() {
-        assert_eq!(next_state(UiState::Voice, ShortcutKey::V), UiState::Hidden);
+    fn voice_voice_key_hides() {
+        assert_eq!(next_state(UiState::Voice, ShortcutKey::Voice), UiState::Hidden);
     }
 
     #[test]
-    fn voice_space_switches_to_panel() {
-        assert_eq!(next_state(UiState::Voice, ShortcutKey::Space), UiState::Panel);
+    fn voice_panel_key_switches_to_panel() {
+        assert_eq!(next_state(UiState::Voice, ShortcutKey::Panel), UiState::Panel);
     }
 }
 
@@ -754,15 +755,8 @@ pub fn run() {
         engine.stop();
         return;
     }
-    // 状态机：Space 面板侧、V 语音侧（见 next_state）；Ctrl+Alt+C 已移除
-    let space_key = Shortcut::new(
-        Some(Modifiers::CONTROL | Modifiers::ALT),
-        Code::Space,
-    );
-    let v_key = Shortcut::new(
-        Some(Modifiers::CONTROL | Modifiers::ALT),
-        Code::KeyV,
-    );
+    // 状态机：Win+` 面板侧、Win+B 语音侧（见 next_state）
+    let (panel_key, voice_key) = shortcut_pair();
     let app = tauri::Builder::default()
         .manage(ShellState::default())
         .plugin(
@@ -771,10 +765,10 @@ pub fn run() {
                     if event.state() != ShortcutState::Pressed {
                         return;
                     }
-                    if shortcut == &space_key {
-                        handle_shortcut_key(app, ShortcutKey::Space);
-                    } else if shortcut == &v_key {
-                        handle_shortcut_key(app, ShortcutKey::V);
+                    if shortcut == &panel_key {
+                        handle_shortcut_key(app, ShortcutKey::Panel);
+                    } else if shortcut == &voice_key {
+                        handle_shortcut_key(app, ShortcutKey::Voice);
                     }
                 })
                 .build(),
