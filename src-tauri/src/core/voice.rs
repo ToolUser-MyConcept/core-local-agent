@@ -59,6 +59,19 @@ pub const EDGE_VOICES: &[&str] = &[
     "zh-CN-shaanxi-XiaoniNeural",
 ];
 
+/// 复杂问题垫话（brain 与预热共用同一份常量，保证缓存键一致）。
+pub const FILLERS: &[&str] = &[
+    "嗯，让我想想。",
+    "让我捋一下思路。",
+    "呃，等我思考一下。",
+    "嗯，这个我琢磨一下。",
+    "稍等，我想想怎么说。",
+];
+/// 简单问题模型迟迟不出首句时的延迟应答（走缓存，近乎即时）。
+pub const ACK: &str = "嗯。";
+/// TTS 磁盘缓存只收短句（垫话/应答/短答），长句不占盘。
+pub const TTS_CACHE_MAX_CHARS: usize = 30;
+
 /// 语音合成选择（config: tts_engine / tts_voice / tts_offline_voice）。
 #[derive(Clone, Debug, PartialEq)]
 pub struct TtsSelection {
@@ -250,6 +263,9 @@ pub fn voice_log_path() -> PathBuf {
 /// 语音链路诊断日志：只记电平/段/转写/合成成败，>1MiB 轮转。
 pub fn vlog(msg: &str) {
     use std::io::Write;
+    // 并行预热多线程同写日志，加锁防行内交错
+    static VLOG_LOCK: Mutex<()> = Mutex::new(());
+    let _guard = VLOG_LOCK.lock().unwrap();
     let path = voice_log_path();
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
@@ -266,6 +282,59 @@ pub fn vlog(msg: &str) {
             chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
             msg
         );
+    }
+}
+
+/// TTS 短句 PCM 磁盘缓存目录 ~/.wbagent/tts_cache。
+pub fn tts_cache_dir() -> PathBuf {
+    home_dir().join(".wbagent").join("tts_cache")
+}
+
+pub fn tts_cacheable(text: &str) -> bool {
+    let n = text.trim().chars().count();
+    n > 0 && n <= TTS_CACHE_MAX_CHARS
+}
+
+/// 缓存键 = engine|voice|offline|text 的 sha256（截 32 hex 做文件名）。
+/// 实际合成的引擎进键：edge 失败回退离线时缓存的是离线音色，
+/// 下次先查缓存可直接命中回退音色，不再白等 edge 超时。
+pub fn tts_cache_key(engine: &str, sel: &TtsSelection, text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(format!("{engine}|{}|{}|{}", sel.voice, sel.offline, text.trim()).as_bytes());
+    hex_upper(&h.finalize())[..32].to_lowercase()
+}
+
+fn tts_cache_path_in(dir: &Path, engine: &str, sel: &TtsSelection, text: &str) -> PathBuf {
+    dir.join(format!("{}.pcm", tts_cache_key(engine, sel, text)))
+}
+
+/// 读缓存 PCM（i16 LE 单声道 @24k）；缺失/损坏返回 None 走正常合成。
+pub fn tts_cache_load_in(dir: &Path, engine: &str, sel: &TtsSelection, text: &str) -> Option<Vec<f32>> {
+    let bytes = std::fs::read(tts_cache_path_in(dir, engine, sel, text)).ok()?;
+    if bytes.len() < 2 || bytes.len() % 2 != 0 {
+        return None;
+    }
+    let samples: Vec<f32> = bytes
+        .chunks_exact(2)
+        .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0)
+        .collect();
+    if samples.is_empty() { None } else { Some(samples) }
+}
+
+/// 写缓存（先写临时文件再改名，防半截文件被读到）；失败静默。
+pub fn tts_cache_store_in(dir: &Path, engine: &str, sel: &TtsSelection, text: &str, samples: &[f32]) {
+    if samples.is_empty() || std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let mut bytes = Vec::with_capacity(samples.len() * 2);
+    for s in samples {
+        bytes.extend_from_slice(&((s.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes());
+    }
+    let path = tts_cache_path_in(dir, engine, sel, text);
+    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+    if std::fs::write(&tmp, &bytes).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
     }
 }
 
@@ -1049,6 +1118,11 @@ struct Shared {
     play_buf: Mutex<VecDeque<f32>>,
     speak_lock: Mutex<()>,
     selection: Mutex<TtsSelection>,
+    selection_set: AtomicBool,
+    prewarming: AtomicBool,
+    /// 播报流代次：新流/stop_speaking 递增，旧生产者据此作废，
+    /// 防打断后旧句合成完又串进新一轮。
+    speak_gen: AtomicU64,
     #[cfg(windows)]
     models: Mutex<Option<Arc<win::Models>>>,
 }
@@ -1075,6 +1149,9 @@ impl VoiceEngine {
                 play_buf: Mutex::new(VecDeque::new()),
                 speak_lock: Mutex::new(()),
                 selection: Mutex::new(TtsSelection::default()),
+                selection_set: AtomicBool::new(false),
+                prewarming: AtomicBool::new(false),
+                speak_gen: AtomicU64::new(0),
                 #[cfg(windows)]
                 models: Mutex::new(None),
             }),
@@ -1089,13 +1166,93 @@ impl VoiceEngine {
         self.shared.speaking.load(Ordering::SeqCst)
     }
 
-    /// 设置里改语音选择后即时生效（下一次 speak 用新选择）。
+    /// 设置里改语音选择后即时生效（下一次 speak 用新选择）；
+    /// 选择真的变了就后台预热垫话缓存（首次注入配置不预热，
+    /// 等语音启动时再热，免得没开语音先烧网络合成）。
     pub fn set_selection(&self, sel: TtsSelection) {
         vlog(&format!(
             "tts selection engine={} voice={} offline={}",
             sel.engine, sel.voice, sel.offline
         ));
-        *self.shared.selection.lock().unwrap() = sel;
+        let changed = {
+            let mut cur = self.shared.selection.lock().unwrap();
+            let changed = *cur != sel;
+            *cur = sel;
+            changed
+        };
+        let was_set = self.shared.selection_set.swap(true, Ordering::SeqCst);
+        if changed && was_set {
+            self.prewarm_fillers();
+        }
+    }
+
+    /// 后台预热垫话+应答的 TTS 缓存（已缓存的 synth 直接命中，
+    /// 几乎零成本）；语音启动与选择变更时调用，防重复并发。
+    pub fn prewarm_fillers(&self) {
+        #[cfg(windows)]
+        {
+            if self.shared.prewarming.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            let shared = self.shared.clone();
+            std::thread::Builder::new()
+                .name("voice-prewarm".into())
+                .spawn(move || {
+                    let t0 = Instant::now();
+                    let sel = shared.selection.lock().unwrap().clone();
+                    // 预热串行约 15 秒后台热完，ACK 第一句约
+                    // 2.5 秒先入缓存（并发 edge 未验证，不冒进）。
+                    // ACK 最先热（简单问题延迟应答靠它），垫话随后
+                    let texts: Vec<&str> = [ACK].into_iter().chain(FILLERS.iter().copied()).collect();
+                    // edge 握手偶发超时：预热中首句 edge 失败后，
+                    // 其余句直接走离线入缓存，不逐句白等 edge 超时
+                    // （缓存按实际引擎存，播报时先查缓存直接命中）。
+                    let edge_failed = AtomicBool::new(false);
+                    for pair in texts.chunks(1) {
+                    std::thread::scope(|scope| {
+                        for text in pair.iter().copied() {
+                            let shared = &shared;
+                            let sel = &sel;
+                            let edge_failed = &edge_failed;
+                            scope.spawn(move || {
+                                // 选择中途又变了：旧选择预热作废
+                                if *shared.selection.lock().unwrap() != *sel {
+                                    return;
+                                }
+                                let use_sel = if sel.engine == "edge"
+                                    && edge_failed.load(Ordering::SeqCst)
+                                {
+                                    TtsSelection { engine: "matcha".into(), ..sel.clone() }
+                                } else {
+                                    sel.clone()
+                                };
+                                let mut models = shared.models.lock().unwrap().clone();
+                                match win::synth_sentence(shared, &mut models, text, &use_sel, false) {
+                                    Ok(_) => {
+                                        if use_sel.engine == "edge"
+                                            && tts_cache_load_in(&tts_cache_dir(), "edge", sel, text)
+                                                .is_none()
+                                        {
+                                            edge_failed.store(true, Ordering::SeqCst);
+                                        }
+                                    }
+                                    Err(e) => {
+                                        vlog(&format!("timing prewarm fail text={text:?} {e}"));
+                                    }
+                                }
+                            });
+                        }
+                    });
+                    }
+                    vlog(&format!(
+                        "timing prewarm_done engine={} ms={}",
+                        sel.engine,
+                        t0.elapsed().as_millis()
+                    ));
+                    shared.prewarming.store(false, Ordering::SeqCst);
+                })
+                .ok();
+        }
     }
 
     pub fn selection(&self) -> TtsSelection {
@@ -1156,6 +1313,7 @@ impl VoiceEngine {
             self.shared.stop_listen.store(false, Ordering::SeqCst);
             self.shared.active.store(true, Ordering::SeqCst);
             let generation = self.shared.generation.fetch_add(1, Ordering::SeqCst) + 1;
+            self.prewarm_fillers();
             let shared = self.shared.clone();
             std::thread::Builder::new()
                 .name("voice-mode".into())
@@ -1202,7 +1360,28 @@ impl VoiceEngine {
         false
     }
 
+    /// 单流连续播报：句子经 channel 陆续到达（垫话→模型分句），
+    /// 生产者预合成下一句与当前句播放并行，消除句间合成空档。
+    /// channel 关闭且全部播完返回 true；barge-in/停止返回 false，
+    /// 剩余句子整队作废（调用方据此取消后续入队）。
+    pub fn speak_stream(&self, rx: std::sync::mpsc::Receiver<String>) -> bool {
+        #[cfg(not(windows))]
+        {
+            let _ = rx;
+            (self.shared.callbacks.on_error)("语音通话模式仅 Windows 可用".into());
+            return false;
+        }
+        #[cfg(windows)]
+        {
+            let sel = self.selection();
+            return win::speak_stream(&self.shared, rx, &sel);
+        }
+        #[allow(unreachable_code)]
+        false
+    }
+
     pub fn stop_speaking(&self) {
+        self.shared.speak_gen.fetch_add(1, Ordering::SeqCst);
         self.shared.play_stop.store(true, Ordering::SeqCst);
         self.shared.play_buf.lock().unwrap().clear();
     }
@@ -1687,11 +1866,11 @@ mod win {
 
     /// edge-tts 直连合成一句 -> f32 PCM @24k。失败抛 Err 由上层回退 Matcha。
     /// 403 且带 Date 头时校正时钟偏移重试一次（与上游 drm 同理）。
-    fn synth_edge(shared: &Arc<Shared>, sentence: &str, voice: &str) -> Result<Vec<f32>, String> {
+    fn synth_edge(shared: &Arc<Shared>, sentence: &str, voice: &str, interruptible: bool) -> Result<Vec<f32>, String> {
         let deadline = Instant::now() + EDGE_TIMEOUT;
         let mut last_err = String::new();
         for attempt in 0..2 {
-            match synth_edge_once(shared, sentence, voice, deadline) {
+            match synth_edge_once(shared, sentence, voice, deadline, interruptible) {
                 Ok(samples) => return Ok(samples),
                 Err(e) => {
                     let retryable = e.starts_with("edge-tts 403");
@@ -1711,6 +1890,7 @@ mod win {
         sentence: &str,
         voice: &str,
         deadline: Instant,
+        interruptible: bool,
     ) -> Result<Vec<f32>, String> {
         use tungstenite::client::IntoClientRequest;
         let url = format!(
@@ -1789,7 +1969,7 @@ mod win {
 
         let mut mp3: Vec<u8> = Vec::new();
         loop {
-            if shared.play_stop.load(Ordering::SeqCst) {
+            if interruptible && shared.play_stop.load(Ordering::SeqCst) {
                 return Err("edge-tts 被打断".into());
             }
             if Instant::now() >= deadline {
@@ -1935,16 +2115,42 @@ mod win {
     }
 
     /// 按所选顺序逐路合成，失败记日志回退下一路。
-    fn synth_sentence(
+    /// 短句先查磁盘缓存（按回退顺序逐路查，任一命中即播，
+    /// 不再为已缓存的回退音色白等 edge 超时）；合成成功后
+    /// 按实际引擎写缓存。计时日志 timing synth_* 供复测拆段。
+    /// interruptible：播报生产者传 true（barge-in 可打断 edge
+    /// 读取）；预热传 false——play_stop 初值 true 且只在播报流
+    /// 开始时清，预热若查它 edge 必被误判打断（真机实测）。
+    pub fn synth_sentence(
         shared: &Arc<Shared>,
         models: &mut Option<Arc<Models>>,
         sentence: &str,
         sel: &TtsSelection,
+        interruptible: bool,
     ) -> Result<Vec<f32>, String> {
+        let t0 = Instant::now();
+        let chars = sentence.chars().count();
+        let cacheable = tts_cacheable(sentence);
+        if cacheable {
+            let dir = tts_cache_dir();
+            for engine in sel.fallback_order() {
+                if let Some(samples) = tts_cache_load_in(&dir, engine, sel, sentence) {
+                    vlog(&format!(
+                        "timing synth_cache_hit engine={engine} chars={chars} ms={}",
+                        t0.elapsed().as_millis()
+                    ));
+                    return Ok(samples);
+                }
+            }
+        }
+        vlog(&format!(
+            "timing synth_start engine_pref={} chars={chars} cacheable={cacheable}",
+            sel.engine
+        ));
         let mut last_err = String::new();
         for engine in sel.fallback_order() {
             let result = match engine {
-                "edge" => synth_edge(shared, sentence, &sel.voice),
+                "edge" => synth_edge(shared, sentence, &sel.voice, interruptible),
                 "matcha" => {
                     // 懒加载：只有真正走到离线路才加载全部模型，
                     // edge/系统语音试听不再先等约 9 秒模型加载。
@@ -1965,17 +2171,24 @@ mod win {
             };
             match result {
                 Ok(samples) => {
+                    if cacheable {
+                        tts_cache_store_in(&tts_cache_dir(), engine, sel, sentence, &samples);
+                    }
                     vlog(&format!(
-                        "tts {engine} ok voice={} offline={} chars={} dur={:.1}s",
+                        "tts {engine} ok voice={} offline={} chars={} dur={:.1}s synth_ms={}",
                         sel.voice,
                         sel.offline,
-                        sentence.chars().count(),
-                        samples.len() as f32 / OUT_RATE as f32
+                        chars,
+                        samples.len() as f32 / OUT_RATE as f32,
+                        t0.elapsed().as_millis()
                     ));
                     return Ok(samples);
                 }
                 Err(e) => {
-                    vlog(&format!("tts {engine} fail {e} -> fallback"));
+                    vlog(&format!(
+                        "tts {engine} fail {e} -> fallback ms={}",
+                        t0.elapsed().as_millis()
+                    ));
                     last_err = e;
                 }
             }
@@ -1986,13 +2199,6 @@ mod win {
     // ------------------------------------------------------------ 播放
 
     pub fn speak(shared: &Arc<Shared>, text: &str, sel: &TtsSelection) -> bool {
-        // 串行化 speak：上一段没播完/没被打断前，下一段排队（Python 版
-        // 会交叠，Rust 侧收紧，防两路合成抢播放缓冲）
-        let _speak_guard = shared.speak_lock.lock().unwrap();
-        // 不预加载模型：edge/系统语音不依赖本机模型，离线路在
-        // synth_sentence 里懒加载（设置试听首次点击不再等模型加载，
-        // 且 speak 日志立即落盘便于排查请求是否到达）。
-        let models = shared.models.lock().unwrap().clone();
         let sentences = split_sentences(&clean_for_tts(text), 60);
         vlog(&format!(
             "speak sentences={} engine={} text={:?}",
@@ -2003,14 +2209,35 @@ mod win {
         if sentences.is_empty() {
             return true;
         }
-        *shared.last_spoken.lock().unwrap() = sentences.concat();
-        shared.play_stop.store(false, Ordering::SeqCst);
-        shared.speaking.store(true, Ordering::SeqCst);
-        shared.thinking.store(false, Ordering::SeqCst);
-        shared.barge_armed.store(false, Ordering::SeqCst);
-        (shared.callbacks.on_state)("speaking");
+        let (tx, rx) = mpsc::channel::<String>();
+        for sentence in sentences {
+            let _ = tx.send(sentence);
+        }
+        drop(tx);
+        speak_stream(shared, rx, sel)
+    }
 
-        let result = speak_inner(shared, models.clone(), sentences, sel);
+    /// 单流播报：句子陆续到达，生产者线程预合成（容量 2）与
+    /// 播放并行——垫话播放时正文已在合成，句间不再有合成空档。
+    /// speaking 状态等第一句到达才置（思考期不冒充说话，
+    /// 也不误武装 barge-in）；barge-in 置 play_stop 后整队作废。
+    pub fn speak_stream(
+        shared: &Arc<Shared>,
+        sentence_rx: mpsc::Receiver<String>,
+        sel: &TtsSelection,
+    ) -> bool {
+        // 串行化播报流：上一流没播完/没被打断前，下一流排队
+        let _speak_guard = shared.speak_lock.lock().unwrap();
+        let t0 = Instant::now();
+        let gen = shared.speak_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        // 不预加载模型：edge/系统语音不依赖本机模型，离线路在
+        // synth_sentence 里懒加载。
+        let models = shared.models.lock().unwrap().clone();
+        shared.last_spoken.lock().unwrap().clear();
+        shared.play_stop.store(false, Ordering::SeqCst);
+        shared.barge_armed.store(false, Ordering::SeqCst);
+
+        let result = speak_stream_inner(shared, models.clone(), sentence_rx, sel, gen, t0);
 
         shared.speaking.store(false, Ordering::SeqCst);
         shared.barge_armed.store(false, Ordering::SeqCst);
@@ -2022,14 +2249,25 @@ mod win {
             }
             (shared.callbacks.on_state)("listening");
         }
+        vlog(&format!(
+            "timing speak_stream_done ok={result} ms={}",
+            t0.elapsed().as_millis()
+        ));
         result
     }
 
-    fn speak_inner(
+    fn stream_alive(shared: &Arc<Shared>, gen: u64) -> bool {
+        !shared.play_stop.load(Ordering::SeqCst)
+            && shared.speak_gen.load(Ordering::SeqCst) == gen
+    }
+
+    fn speak_stream_inner(
         shared: &Arc<Shared>,
         models: Option<Arc<Models>>,
-        sentences: Vec<String>,
+        sentence_rx: mpsc::Receiver<String>,
         sel: &TtsSelection,
+        gen: u64,
+        t0: Instant,
     ) -> bool {
         let host = cpal::default_host();
         let Some(device) = host.default_output_device() else {
@@ -2094,17 +2332,8 @@ mod win {
             (shared.callbacks.on_error)(format!("扬声器启动失败：{e}"));
             return false;
         }
-        // 开播 0.8 秒后才武装打断，避免开头回声误触发
-        {
-            let shared = shared.clone();
-            std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(800));
-                if shared.speaking.load(Ordering::SeqCst) {
-                    shared.barge_armed.store(true, Ordering::SeqCst);
-                }
-            });
-        }
-        // 生产者线程逐句合成入队（容量 2 预取），主线程喂播放缓冲
+        // 生产者线程：收句→清洗分句→合成→入队（容量 2 预取）。
+        // 当前句播放期间下一句已在合成，消除句间空档。
         let (tx, rx) = mpsc::sync_channel::<Option<Vec<f32>>>(2);
         {
             let shared = shared.clone();
@@ -2113,28 +2342,50 @@ mod win {
             std::thread::Builder::new()
                 .name("voice-tts".into())
                 .spawn(move || {
-                    for sentence in &sentences {
-                        if shared.play_stop.load(Ordering::SeqCst) {
+                    let mut first = true;
+                    'outer: loop {
+                        if !stream_alive(&shared, gen) {
                             break;
                         }
-                        let samples = match synth_sentence(&shared, &mut models, sentence, &sel) {
-                            Ok(s) => s,
-                            Err(e) => {
-                                vlog(&format!("tts synth error {e}"));
-                                Vec::new()
-                            }
+                        let chunk = match sentence_rx.recv_timeout(Duration::from_millis(200)) {
+                            Ok(c) => c,
+                            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
                         };
-                        let samples = resample_linear(&samples, OUT_RATE, out_rate);
-                        loop {
-                            if shared.play_stop.load(Ordering::SeqCst) {
-                                break;
+                        for sentence in split_sentences(&clean_for_tts(&chunk), 60) {
+                            if !stream_alive(&shared, gen) {
+                                break 'outer;
                             }
-                            match tx.try_send(Some(samples.clone())) {
-                                Ok(()) => break,
-                                Err(mpsc::TrySendError::Full(_)) => {
-                                    std::thread::sleep(Duration::from_millis(100));
+                            if first {
+                                first = false;
+                                shared.speaking.store(true, Ordering::SeqCst);
+                                shared.thinking.store(false, Ordering::SeqCst);
+                                (shared.callbacks.on_state)("speaking");
+                                vlog(&format!(
+                                    "timing first_sentence_synth ms_since_stream={}",
+                                    t0.elapsed().as_millis()
+                                ));
+                            }
+                            shared.last_spoken.lock().unwrap().push_str(&sentence);
+                            let samples = match synth_sentence(&shared, &mut models, &sentence, &sel, true) {
+                                Ok(s) => s,
+                                Err(e) => {
+                                    vlog(&format!("tts synth error {e}"));
+                                    Vec::new()
                                 }
-                                Err(mpsc::TrySendError::Disconnected(_)) => return,
+                            };
+                            let samples = resample_linear(&samples, OUT_RATE, out_rate);
+                            loop {
+                                if !stream_alive(&shared, gen) {
+                                    break 'outer;
+                                }
+                                match tx.try_send(Some(samples.clone())) {
+                                    Ok(()) => break,
+                                    Err(mpsc::TrySendError::Full(_)) => {
+                                        std::thread::sleep(Duration::from_millis(100));
+                                    }
+                                    Err(mpsc::TrySendError::Disconnected(_)) => return,
+                                }
                             }
                         }
                     }
@@ -2142,12 +2393,31 @@ mod win {
                 })
                 .ok();
         }
-        while !shared.play_stop.load(Ordering::SeqCst) {
+        let mut play_started = false;
+        while stream_alive(shared, gen) {
             match rx.recv_timeout(Duration::from_millis(200)) {
                 Ok(Some(samples)) => {
+                    if !play_started && !samples.is_empty() {
+                        play_started = true;
+                        vlog(&format!(
+                            "timing play_start ms_since_stream={}",
+                            t0.elapsed().as_millis()
+                        ));
+                        // 开播 0.8 秒后才武装打断，避免开头回声误触发
+                        let shared_arm = shared.clone();
+                        std::thread::spawn(move || {
+                            std::thread::sleep(Duration::from_millis(800));
+                            if shared_arm.speaking.load(Ordering::SeqCst)
+                                && shared_arm.speak_gen.load(Ordering::SeqCst) == gen
+                            {
+                                shared_arm.barge_armed.store(true, Ordering::SeqCst);
+                            }
+                        });
+                    }
                     shared.play_buf.lock().unwrap().extend(samples);
-                    // 等缓冲降到 0.4 秒以下再取下一句，防堆太多打断不干净
-                    while !shared.play_stop.load(Ordering::SeqCst) {
+                    // 等缓冲降到 0.4 秒以下再取下一句，防堆太多打断不干净；
+                    // 等待期间生产者继续预合成后续句。
+                    while stream_alive(shared, gen) {
                         let remain =
                             shared.play_buf.lock().unwrap().len() as f32 / out_rate as f32;
                         if remain < 0.4 {
@@ -2161,14 +2431,14 @@ mod win {
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
         }
-        while !shared.play_stop.load(Ordering::SeqCst) {
+        while stream_alive(shared, gen) {
             if shared.play_buf.lock().unwrap().is_empty() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(50));
         }
         drop(stream);
-        !shared.play_stop.load(Ordering::SeqCst)
+        stream_alive(shared, gen)
     }
 }
 
@@ -2371,6 +2641,36 @@ mod tests {
         assert!((samples.len() as i32 - 2400).abs() <= 2);
         assert!((samples[100] - 0.5).abs() < 0.01);
         assert!(parse_wav_pcm16(b"nope").is_err());
+    }
+
+    #[test]
+    fn tts_cache_key_and_roundtrip() {
+        let sel = TtsSelection::default();
+        // 垫话/应答都在缓存长度内，长句不缓存
+        assert!(FILLERS.iter().all(|f| tts_cacheable(f)));
+        assert!(tts_cacheable(ACK));
+        assert!(tts_cacheable(&"甲".repeat(30)));
+        assert!(!tts_cacheable(&"甲".repeat(31)));
+        assert!(!tts_cacheable("  "));
+        // 键随 engine/voice/offline/text 任一变化而变化
+        let k = tts_cache_key("edge", &sel, "嗯。");
+        assert_ne!(k, tts_cache_key("matcha", &sel, "嗯。"));
+        assert_ne!(k, tts_cache_key("edge", &sel, "嗯，让我想想。"));
+        let sel2 = TtsSelection::from_strs("edge", "zh-CN-YunxiNeural", "deep");
+        assert_ne!(k, tts_cache_key("edge", &sel2, "嗯。"));
+        // PCM 往返（i16 量化误差内）
+        let dir = std::env::temp_dir().join(format!("core-tts-cache-test-{}", std::process::id()));
+        let samples = vec![0.0f32, 0.5, -0.5, 0.25, -1.0];
+        assert!(tts_cache_load_in(&dir, "edge", &sel, "嗯。").is_none());
+        tts_cache_store_in(&dir, "edge", &sel, "嗯。", &samples);
+        let loaded = tts_cache_load_in(&dir, "edge", &sel, "嗯。").unwrap();
+        assert_eq!(loaded.len(), samples.len());
+        for (a, b) in loaded.iter().zip(&samples) {
+            assert!((a - b).abs() < 0.001, "{a} vs {b}");
+        }
+        // 不同引擎不串缓存
+        assert!(tts_cache_load_in(&dir, "sapi", &sel, "嗯。").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
