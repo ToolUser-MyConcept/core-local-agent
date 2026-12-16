@@ -3,9 +3,12 @@
 //!
 //! - 识别 sherpa-onnx SenseVoice int8（中/英/日/韩/粤，中文优先），本机离线
 //! - 断句 Silero VAD，最后一个音节后静默满 2 秒打包一句
-//! - 合成 微软神经语音 edge-tts 直连（zh-CN-XiaoxiaoNeural，语速 +6%，
-//!   Sec-MS-GEC v2 令牌，代理走 brain::llm::resolved_proxy 与模型/搜索
-//!   同口径）；断网/失败自动回退本机 Matcha，不哑
+//! - 合成三路手动选（设置 tts_engine，默认 edge）：微软神经语音
+//!   edge-tts 直连（中文音色见 EDGE_VOICES，语速 +6%，Sec-MS-GEC v2
+//!   令牌，代理走 brain::llm::resolved_proxy 与模型/搜索同口径）/
+//!   本机离线 Matcha（单说话人模型，标准/低沉/明亮三档变调音色）/
+//!   Windows 系统语音 SAPI（System.Speech 合成到 wav 再播）。
+//!   所选路失败自动回退下一路并记 voice.log，不哑
 //! - 打断 播放中检测到人声（VAD + 电平门限，防扬声器回声自打断）立即停播
 //! - 录音/播放 cpal（WASAPI）；edge 返回的 mp3 用 symphonia 解码
 //!
@@ -42,6 +45,127 @@ pub const MAX_UTTERANCE: f32 = 60.0;
 pub const OUT_RATE: u32 = 24_000;
 /// 微软神经语音：晓晓，温暖自然女声（2026-12-14 用户选定）
 pub const EDGE_VOICE: &str = "zh-CN-XiaoxiaoNeural";
+/// edge-tts 实际可用的中文神经语音（2026-12-16 核实：readaloud 服务
+/// 只有这 8 个中文音色；晓辰/晓涵/晓墨等是 Azure 付费目录，edge
+/// 免费通道调不到，不进下拉免得选了必回退）。
+pub const EDGE_VOICES: &[&str] = &[
+    "zh-CN-XiaoxiaoNeural",
+    "zh-CN-XiaoyiNeural",
+    "zh-CN-YunxiNeural",
+    "zh-CN-YunjianNeural",
+    "zh-CN-YunyangNeural",
+    "zh-CN-YunxiaNeural",
+    "zh-CN-liaoning-XiaobeiNeural",
+    "zh-CN-shaanxi-XiaoniNeural",
+];
+
+/// 语音合成选择（config: tts_engine / tts_voice / tts_offline_voice）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct TtsSelection {
+    /// edge（联网神经）/ matcha（离线）/ sapi（系统）
+    pub engine: String,
+    /// edge 音色 id（EDGE_VOICES 之一）
+    pub voice: String,
+    /// 离线音色 standard / deep / bright（Matcha 单说话人变调）
+    pub offline: String,
+}
+
+impl Default for TtsSelection {
+    fn default() -> Self {
+        TtsSelection {
+            engine: "edge".into(),
+            voice: EDGE_VOICE.into(),
+            offline: "standard".into(),
+        }
+    }
+}
+
+impl TtsSelection {
+    /// 非法值逐项落默认，永不产出调不通的组合。
+    pub fn from_strs(engine: &str, voice: &str, offline: &str) -> Self {
+        let d = TtsSelection::default();
+        TtsSelection {
+            engine: if matches!(engine, "edge" | "matcha" | "sapi") {
+                engine.into()
+            } else {
+                d.engine
+            },
+            voice: if EDGE_VOICES.contains(&voice) {
+                voice.into()
+            } else {
+                d.voice
+            },
+            offline: if matches!(offline, "standard" | "deep" | "bright") {
+                offline.into()
+            } else {
+                d.offline
+            },
+        }
+    }
+
+    /// 所选优先、其余依次回退的合成顺序。
+    pub fn fallback_order(&self) -> [&'static str; 3] {
+        match self.engine.as_str() {
+            "matcha" => ["matcha", "sapi", "edge"],
+            "sapi" => ["sapi", "matcha", "edge"],
+            _ => ["edge", "matcha", "sapi"],
+        }
+    }
+
+    /// 离线变调倍率（<1 低沉拉长，>1 明亮缩短）。
+    pub fn offline_pitch(&self) -> f32 {
+        match self.offline.as_str() {
+            "deep" => 0.85,
+            "bright" => 1.15,
+            _ => 1.0,
+        }
+    }
+}
+
+/// 解析 SAPI 合成的 wav（PCM16，单/双声道）-> 单声道 f32 @24k。
+pub fn parse_wav_pcm16(bytes: &[u8]) -> Result<Vec<f32>, String> {
+    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return Err("系统语音 wav 头异常".into());
+    }
+    let mut channels = 1u16;
+    let mut rate = 22_050u32;
+    let mut bits = 16u16;
+    let mut data: Option<&[u8]> = None;
+    let mut pos = 12usize;
+    while pos + 8 <= bytes.len() {
+        let id = &bytes[pos..pos + 4];
+        let size = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as usize;
+        let body = &bytes[pos + 8..(pos + 8 + size).min(bytes.len())];
+        match id {
+            b"fmt " if body.len() >= 16 => {
+                channels = u16::from_le_bytes(body[2..4].try_into().unwrap()).max(1);
+                rate = u32::from_le_bytes(body[4..8].try_into().unwrap());
+                bits = u16::from_le_bytes(body[14..16].try_into().unwrap());
+            }
+            b"data" => data = Some(body),
+            _ => {}
+        }
+        pos += 8 + size + (size % 2);
+    }
+    if bits != 16 {
+        return Err(format!("系统语音 wav 位深 {bits} 不支持"));
+    }
+    let data = data.ok_or("系统语音 wav 无数据")?;
+    let frames = data.len() / 2 / channels as usize;
+    let mut mono = Vec::with_capacity(frames);
+    for f in 0..frames {
+        let mut sum = 0f32;
+        for ch in 0..channels as usize {
+            let i = (f * channels as usize + ch) * 2;
+            sum += i16::from_le_bytes(data[i..i + 2].try_into().unwrap()) as f32 / 32768.0;
+        }
+        mono.push(sum / channels as f32);
+    }
+    if mono.is_empty() {
+        return Err("系统语音 wav 为空".into());
+    }
+    Ok(resample_linear(&mono, rate, OUT_RATE))
+}
 /// 语速略快于默认，接近正常说话
 pub const EDGE_RATE: &str = "+6%";
 
@@ -581,11 +705,12 @@ pub fn xml_escape(text: &str) -> String {
     out
 }
 
-/// SSML（晓晓 +6% 语速，与 Python Communicate(rate="+6%") 一致）。
-pub fn build_ssml(sentence: &str) -> String {
+/// SSML（所选神经音色 +6% 语速，与 Python Communicate(rate="+6%") 一致）。
+pub fn build_ssml(sentence: &str, voice: &str) -> String {
+    let voice = if EDGE_VOICES.contains(&voice) { voice } else { EDGE_VOICE };
     format!(
         "<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='zh-CN'>\
-         <voice name='{EDGE_VOICE}'><prosody pitch='+0Hz' rate='{EDGE_RATE}' volume='+0%'>{}</prosody></voice></speak>",
+         <voice name='{voice}'><prosody pitch='+0Hz' rate='{EDGE_RATE}' volume='+0%'>{}</prosody></voice></speak>",
         xml_escape(&strip_incompatible_chars(sentence))
     )
 }
@@ -923,6 +1048,7 @@ struct Shared {
     last_spoken: Mutex<String>,
     play_buf: Mutex<VecDeque<f32>>,
     speak_lock: Mutex<()>,
+    selection: Mutex<TtsSelection>,
     #[cfg(windows)]
     models: Mutex<Option<Arc<win::Models>>>,
 }
@@ -948,6 +1074,7 @@ impl VoiceEngine {
                 last_spoken: Mutex::new(String::new()),
                 play_buf: Mutex::new(VecDeque::new()),
                 speak_lock: Mutex::new(()),
+                selection: Mutex::new(TtsSelection::default()),
                 #[cfg(windows)]
                 models: Mutex::new(None),
             }),
@@ -960,6 +1087,19 @@ impl VoiceEngine {
 
     pub fn is_speaking(&self) -> bool {
         self.shared.speaking.load(Ordering::SeqCst)
+    }
+
+    /// 设置里改语音选择后即时生效（下一次 speak 用新选择）。
+    pub fn set_selection(&self, sel: TtsSelection) {
+        vlog(&format!(
+            "tts selection engine={} voice={} offline={}",
+            sel.engine, sel.voice, sel.offline
+        ));
+        *self.shared.selection.lock().unwrap() = sel;
+    }
+
+    pub fn selection(&self) -> TtsSelection {
+        self.shared.selection.lock().unwrap().clone()
     }
 
     pub fn device_name(&self) -> String {
@@ -1042,15 +1182,21 @@ impl VoiceEngine {
     /// 分句合成播放（预取流水线：播当前句时合成下一句）；
     /// 阻塞到播完或被打断。返回 true=完整播完。
     pub fn speak(&self, text: &str) -> bool {
+        self.speak_with(text, None)
+    }
+
+    /// 指定选择朗读（设置试听用，不改当前选择）；None 用当前选择。
+    pub fn speak_with(&self, text: &str, sel: Option<TtsSelection>) -> bool {
         #[cfg(not(windows))]
         {
-            let _ = text;
+            let _ = (text, sel);
             (self.shared.callbacks.on_error)("语音通话模式仅 Windows 可用".into());
             return false;
         }
         #[cfg(windows)]
         {
-            return win::speak(&self.shared, text);
+            let sel = sel.unwrap_or_else(|| self.selection());
+            return win::speak(&self.shared, text, &sel);
         }
         #[allow(unreachable_code)]
         false
@@ -1435,7 +1581,7 @@ mod win {
 
     // ------------------------------------------------------------ 合成
 
-    fn synth_matcha(models: &Models, sentence: &str) -> Result<Vec<f32>, String> {
+    fn synth_matcha(models: &Models, sentence: &str, pitch: f32) -> Result<Vec<f32>, String> {
         let (samples, src_rate) = {
             let tts = models.tts.lock().unwrap();
             let gen = sherpa_onnx::GenerationConfig {
@@ -1451,7 +1597,9 @@ mod win {
         if src_rate <= 0 {
             return Err("Matcha 返回采样率异常".into());
         }
-        Ok(resample_linear(&samples, src_rate as u32, OUT_RATE))
+        // 变调：按 pitch 缩放等效采样率（低沉拉长/明亮缩短）
+        let eff = ((src_rate as f32) * pitch).round().max(1.0) as u32;
+        Ok(resample_linear(&samples, eff, OUT_RATE))
     }
 
     /// 解析 http://host:port 形态代理（resolved_proxy 的输出形态）。
@@ -1539,11 +1687,11 @@ mod win {
 
     /// edge-tts 直连合成一句 -> f32 PCM @24k。失败抛 Err 由上层回退 Matcha。
     /// 403 且带 Date 头时校正时钟偏移重试一次（与上游 drm 同理）。
-    fn synth_edge(shared: &Arc<Shared>, sentence: &str) -> Result<Vec<f32>, String> {
+    fn synth_edge(shared: &Arc<Shared>, sentence: &str, voice: &str) -> Result<Vec<f32>, String> {
         let deadline = Instant::now() + EDGE_TIMEOUT;
         let mut last_err = String::new();
         for attempt in 0..2 {
-            match synth_edge_once(shared, sentence, deadline) {
+            match synth_edge_once(shared, sentence, voice, deadline) {
                 Ok(samples) => return Ok(samples),
                 Err(e) => {
                     let retryable = e.starts_with("edge-tts 403");
@@ -1561,6 +1709,7 @@ mod win {
     fn synth_edge_once(
         shared: &Arc<Shared>,
         sentence: &str,
+        voice: &str,
         deadline: Instant,
     ) -> Result<Vec<f32>, String> {
         use tungstenite::client::IntoClientRequest;
@@ -1633,7 +1782,7 @@ mod win {
         let ssml_msg = format!(
             "X-RequestId:{}\r\nContent-Type:application/ssml+xml\r\nX-Timestamp:{ts}Z\r\nPath:ssml\r\n\r\n{}",
             random_hex32(),
-            build_ssml(sentence)
+            build_ssml(sentence, voice)
         );
         ws.send(tungstenite::Message::Text(ssml_msg.into()))
             .map_err(|e| format!("edge-tts SSML 发送失败：{e}"))?;
@@ -1751,38 +1900,90 @@ mod win {
         Ok(resample_linear(&mono, src_rate, OUT_RATE))
     }
 
+    /// Windows 系统语音（SAPI）：System.Speech 合成到临时 wav 再解析，
+    /// 文本与路径走环境变量不拼进脚本（防注入）。优先中文慧慧。
+    fn synth_sapi(sentence: &str) -> Result<Vec<f32>, String> {
+        let wav = std::env::temp_dir().join(format!(
+            "core-sapi-{}-{}.wav",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        let script = "Add-Type -AssemblyName System.Speech; \
+            $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; \
+            $zh = $s.GetInstalledVoices() | Where-Object { $_.VoiceInfo.Culture.Name -eq 'zh-CN' } | Select-Object -First 1; \
+            if ($zh) { $s.SelectVoice($zh.VoiceInfo.Name) }; \
+            $s.Rate = 1; \
+            $s.SetOutputToWaveFile($env:CORE_TTS_WAV); \
+            $s.Speak($env:CORE_TTS_TEXT); \
+            $s.Dispose()";
+        let out = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .env("CORE_TTS_TEXT", sentence)
+            .env("CORE_TTS_WAV", &wav)
+            .output()
+            .map_err(|e| format!("系统语音启动失败：{e}"))?;
+        let bytes = std::fs::read(&wav).unwrap_or_default();
+        let _ = std::fs::remove_file(&wav);
+        if bytes.is_empty() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            return Err(format!(
+                "系统语音合成失败：{}",
+                err.trim().chars().take(160).collect::<String>()
+            ));
+        }
+        parse_wav_pcm16(&bytes)
+    }
+
+    /// 按所选顺序逐路合成，失败记日志回退下一路。
     fn synth_sentence(
         shared: &Arc<Shared>,
-        models: &Models,
+        models: Option<&Models>,
         sentence: &str,
+        sel: &TtsSelection,
     ) -> Result<Vec<f32>, String> {
-        match synth_edge(shared, sentence) {
-            Ok(samples) => {
-                vlog(&format!(
-                    "tts edge ok chars={} dur={:.1}s",
-                    sentence.chars().count(),
-                    samples.len() as f32 / OUT_RATE as f32
-                ));
-                Ok(samples)
-            }
-            Err(e) => {
-                vlog(&format!("tts edge fail {e} -> matcha fallback"));
-                synth_matcha(models, sentence)
+        let mut last_err = String::new();
+        for engine in sel.fallback_order() {
+            let result = match engine {
+                "edge" => synth_edge(shared, sentence, &sel.voice),
+                "matcha" => match models {
+                    Some(m) => synth_matcha(m, sentence, sel.offline_pitch()),
+                    None => Err("离线模型未加载".into()),
+                },
+                _ => synth_sapi(sentence),
+            };
+            match result {
+                Ok(samples) => {
+                    vlog(&format!(
+                        "tts {engine} ok voice={} offline={} chars={} dur={:.1}s",
+                        sel.voice,
+                        sel.offline,
+                        sentence.chars().count(),
+                        samples.len() as f32 / OUT_RATE as f32
+                    ));
+                    return Ok(samples);
+                }
+                Err(e) => {
+                    vlog(&format!("tts {engine} fail {e} -> fallback"));
+                    last_err = e;
+                }
             }
         }
+        Err(last_err)
     }
 
     // ------------------------------------------------------------ 播放
 
-    pub fn speak(shared: &Arc<Shared>, text: &str) -> bool {
+    pub fn speak(shared: &Arc<Shared>, text: &str, sel: &TtsSelection) -> bool {
         // 串行化 speak：上一段没播完/没被打断前，下一段排队（Python 版
         // 会交叠，Rust 侧收紧，防两路合成抢播放缓冲）
         let _speak_guard = shared.speak_lock.lock().unwrap();
+        // 模型加载失败不直接哑：edge/系统语音两路不依赖本机模型，
+        // 只有离线路需要；回退链会跳过离线。
         let models = match load_models(shared) {
-            Ok(m) => m,
+            Ok(m) => Some(m),
             Err(e) => {
-                (shared.callbacks.on_error)(format!("语音模型加载失败：{e}"));
-                return false;
+                vlog(&format!("voice models unavailable: {e}"));
+                None
             }
         };
         let sentences = split_sentences(&clean_for_tts(text), 60);
@@ -1801,20 +2002,27 @@ mod win {
         shared.barge_armed.store(false, Ordering::SeqCst);
         (shared.callbacks.on_state)("speaking");
 
-        let result = speak_inner(shared, &models, sentences);
+        let result = speak_inner(shared, models.clone(), sentences, sel);
 
         shared.speaking.store(false, Ordering::SeqCst);
         shared.barge_armed.store(false, Ordering::SeqCst);
         shared.play_buf.lock().unwrap().clear();
         if shared.active.load(Ordering::SeqCst) {
             // 清掉播放期回声在 VAD 里攒的段
-            models.vad.lock().unwrap().reset();
+            if let Some(m) = &models {
+                m.vad.lock().unwrap().reset();
+            }
             (shared.callbacks.on_state)("listening");
         }
         result
     }
 
-    fn speak_inner(shared: &Arc<Shared>, models: &Arc<Models>, sentences: Vec<String>) -> bool {
+    fn speak_inner(
+        shared: &Arc<Shared>,
+        models: Option<Arc<Models>>,
+        sentences: Vec<String>,
+        sel: &TtsSelection,
+    ) -> bool {
         let host = cpal::default_host();
         let Some(device) = host.default_output_device() else {
             (shared.callbacks.on_error)("扬声器打不开（无默认输出设备）".into());
@@ -1893,6 +2101,7 @@ mod win {
         {
             let shared = shared.clone();
             let models = models.clone();
+            let sel = sel.clone();
             std::thread::Builder::new()
                 .name("voice-tts".into())
                 .spawn(move || {
@@ -1900,7 +2109,7 @@ mod win {
                         if shared.play_stop.load(Ordering::SeqCst) {
                             break;
                         }
-                        let samples = match synth_sentence(&shared, &models, sentence) {
+                        let samples = match synth_sentence(&shared, models.as_deref(), sentence, &sel) {
                             Ok(s) => s,
                             Err(e) => {
                                 vlog(&format!("tts synth error {e}"));
@@ -2086,8 +2295,8 @@ mod tests {
 
     #[test]
     fn ssml_and_dates() {
-        let ssml = build_ssml("你好<世界>&\"引号\"");
-        assert!(ssml.contains("zh-CN-XiaoxiaoNeural"));
+        let ssml = build_ssml("你好<世界>&\"引号\"", "zh-CN-YunxiNeural");
+        assert!(ssml.contains("zh-CN-YunxiNeural"));
         assert!(ssml.contains("rate='+6%'"));
         assert!(ssml.contains("你好&lt;世界&gt;&amp;&quot;引号&quot;"));
         assert_eq!(strip_incompatible_chars("a\u{1}b\u{b}c"), "abc");
@@ -2115,6 +2324,45 @@ mod tests {
             .all(|p| p.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_lowercase())));
         // 跨桶必变
         assert_ne!(sec_ms_gec_v2(1_733_500_000), sec_ms_gec_v2(1_733_500_000 + 600));
+    }
+
+    #[test]
+    fn tts_selection_and_wav() {
+        let d = TtsSelection::default();
+        assert_eq!(d.engine, "edge");
+        assert_eq!(d.fallback_order(), ["edge", "matcha", "sapi"]);
+        assert_eq!(
+            TtsSelection::from_strs("matcha", "bad", "deep").fallback_order(),
+            ["matcha", "sapi", "edge"]
+        );
+        assert_eq!(
+            TtsSelection::from_strs("sapi", "zh-CN-YunxiNeural", "bright").voice,
+            "zh-CN-YunxiNeural"
+        );
+        assert_eq!(TtsSelection::from_strs("x", "y", "z"), d);
+        assert!(TtsSelection::from_strs("matcha", "", "deep").offline_pitch() < 1.0);
+        // 构造 PCM16 wav（22050 单声道 2205 样本）解析应重采样到 24k
+        let mut wav = Vec::new();
+        let data_len = 2205u32 * 2;
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&22050u32.to_le_bytes());
+        wav.extend_from_slice(&44100u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_len.to_le_bytes());
+        for _ in 0..2205 {
+            wav.extend_from_slice(&16384i16.to_le_bytes());
+        }
+        let samples = parse_wav_pcm16(&wav).unwrap();
+        assert!((samples.len() as i32 - 2400).abs() <= 2);
+        assert!((samples[100] - 0.5).abs() < 0.01);
+        assert!(parse_wav_pcm16(b"nope").is_err());
     }
 
     #[test]

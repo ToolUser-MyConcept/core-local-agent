@@ -491,6 +491,18 @@ function Panel() {
 }
 
 /* ---------------------------------------------------------------- 设置 */
+// edge-tts 实际可用的中文神经语音（与 Rust EDGE_VOICES 同表）
+const EDGE_VOICES: [string, string][] = [
+  ["zh-CN-XiaoxiaoNeural", "晓晓 · 温暖女声"],
+  ["zh-CN-XiaoyiNeural", "晓伊 · 活泼女声"],
+  ["zh-CN-YunxiNeural", "云希 · 阳光男声"],
+  ["zh-CN-YunjianNeural", "云健 · 激昂男声"],
+  ["zh-CN-YunyangNeural", "云扬 · 专业男声"],
+  ["zh-CN-YunxiaNeural", "云夏 · 可爱男声"],
+  ["zh-CN-liaoning-XiaobeiNeural", "晓北 · 东北话女声"],
+  ["zh-CN-shaanxi-XiaoniNeural", "晓妮 · 陕西话女声"],
+];
+
 function Settings() {
   const { state, setState, down, refresh } = useCoreState();
   const lang: Lang = state?.language ?? "zh";
@@ -631,6 +643,87 @@ function Settings() {
           ))}
         </div>
         <p className="note">{t(`perm_${state.permission_mode}_desc`, lang)}</p>
+      </section>
+
+      <section className="card">
+        <h2>{t("tts", lang)}</h2>
+        <p className="note">{t("tts_note", lang)}</p>
+        <div className="seg">
+          {(["edge", "matcha", "sapi"] as const).map((e) => (
+            <button
+              key={e}
+              className={state.tts_engine === e ? "on" : ""}
+              onClick={() => patch({ tts_engine: e })}
+            >
+              {t(`tts_${e}`, lang)}
+            </button>
+          ))}
+        </div>
+        {state.tts_engine === "edge" && (
+          <div className="row">
+            <select
+              value={state.tts_voice}
+              aria-label={t("tts_voice", lang)}
+              onChange={(ev) => patch({ tts_voice: ev.target.value })}
+            >
+              {EDGE_VOICES.map(([id, label]) => (
+                <option key={id} value={id}>
+                  {label}
+                </option>
+              ))}
+            </select>
+            <button
+              onClick={() =>
+                api.voicePreview({
+                  tts_engine: "edge",
+                  tts_voice: state.tts_voice,
+                })
+              }
+            >
+              {t("tts_preview", lang)}
+            </button>
+          </div>
+        )}
+        {state.tts_engine === "matcha" && (
+          <>
+            <div className="row">
+              <select
+                value={state.tts_offline_voice}
+                aria-label={t("tts_voice", lang)}
+                onChange={(ev) =>
+                  patch({ tts_offline_voice: ev.target.value })
+                }
+              >
+                <option value="standard">标准音色</option>
+                <option value="deep">低沉音色</option>
+                <option value="bright">明亮音色</option>
+              </select>
+              <button
+                onClick={() =>
+                  api.voicePreview({
+                    tts_engine: "matcha",
+                    tts_offline_voice: state.tts_offline_voice,
+                  })
+                }
+              >
+                {t("tts_preview", lang)}
+              </button>
+            </div>
+            <p className="note">{t("tts_offline_note", lang)}</p>
+          </>
+        )}
+        {state.tts_engine === "sapi" && (
+          <>
+            <div className="row">
+              <button
+                onClick={() => api.voicePreview({ tts_engine: "sapi" })}
+              >
+                {t("tts_preview", lang)}
+              </button>
+            </div>
+            <p className="note">{t("tts_sapi_note", lang)}</p>
+          </>
+        )}
       </section>
 
       <section className="card">

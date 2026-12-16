@@ -650,6 +650,33 @@ pub fn run() {
         }
         return;
     }
+    // 三路合成真机自检（用户放行后用，不开麦）：
+    // --tts-test edge|matcha|sapi [音色id/离线档] "要说的话"
+    if let Some(pos) = args.iter().position(|a| a == "--tts-test") {
+        let engine_name = args.get(pos + 1).cloned().unwrap_or_else(|| "edge".into());
+        let variant = args.get(pos + 2).cloned().unwrap_or_default();
+        let text = args.get(pos + 3).cloned()
+            .unwrap_or_else(|| "你好，我是主机智能体，这是语音测试。".into());
+        let root = repo_root().unwrap_or_else(|| PathBuf::from("."));
+        let engine = core::voice::VoiceEngine::new(
+            core::voice::resolve_model_dir(Some(&root)),
+            core::voice::VoiceCallbacks {
+                on_utterance: Arc::new(|_| {}),
+                on_state: Arc::new(|s: &str| println!("voice_state={s}")),
+                on_level: Arc::new(|_| {}),
+                on_error: Arc::new(|e: String| eprintln!("voice_error={e}")),
+            },
+        );
+        let sel = core::voice::TtsSelection::from_strs(
+            &engine_name,
+            if engine_name == "edge" { &variant } else { "" },
+            if engine_name == "matcha" { &variant } else { "" },
+        );
+        println!("tts_test engine={} voice={} offline={}", sel.engine, sel.voice, sel.offline);
+        let done = engine.speak_with(&text, Some(sel));
+        println!("voice_speak_done={done}");
+        return;
+    }
     // 语音真机自检（用户放行后用）：--voice-test "要说的话" [聆听秒数]
     // 开麦聆听指定秒数（转写打印）后朗读文本；不碰系统音量。
     if let Some(pos) = args.iter().position(|a| a == "--voice-test") {

@@ -21,7 +21,7 @@ use serde_json::{json, Map, Value};
 
 use super::computer;
 use super::exec::ExecEngine;
-use super::voice::{VoiceCallbacks, VoiceEngine};
+use super::voice::{TtsSelection, VoiceCallbacks, VoiceEngine};
 use super::gate::Gate;
 use super::policy;
 use super::scheduler::Scheduler;
@@ -48,6 +48,14 @@ fn permission_text(mode: &str) -> &'static str {
         "chat" => "- 当前是「仅聊天」档：不能执行任务，只能读文件、读记忆、看活动记录和聊天。\n- 用户让你动手时，告诉他先去设置里把权限档位改成「需审批」或「完全权限」。",
         _ => "- 你可以跑命令、写文件、调 MCP 工具，但每次执行前系统会弹确认给用户，\n  你只管发起工具调用。用户拒绝就不要重试同一操作，换办法或说明情况。\n- 系统级操作（改注册表/系统设置、关机、删系统目录）会被硬拦截，不要尝试。\n- 你还能接管电脑（take_over_computer 看屏幕+动鼠标键盘，每步弹确认）和看屏幕（look_at_screen）。接管只用于明确具体的图形界面任务，能用命令解决的别接管；每步吃一次额度。",
     }
+}
+
+fn selection_from_cfg(cfg: &Map<String, Value>) -> TtsSelection {
+    TtsSelection::from_strs(
+        store::cfg_str(cfg, "tts_engine"),
+        store::cfg_str(cfg, "tts_voice"),
+        store::cfg_str(cfg, "tts_offline_voice"),
+    )
 }
 
 const DISTILL_PROMPT: &str = "你是记忆整理员。下面是用户上次开机和管家的对话记录与活动概览。\n提炼成 JSON，只输出 JSON，不要解释：\n{\"items\": [{\"category\": \"工作类/游戏类/用户兴趣类/日常类/其他 之一\",\n            \"file\": \"profile.md 或 projects.md 或 machine.md 或 daily\",\n            \"text\": \"一条有明确证据的事实或进展，一句话\"}]}\n分类：工作类=学习/工作/项目进展与卡点；游戏类=游戏相关；用户兴趣类=长期偏好与兴趣；\n日常类=日常事务与生活安排；其他=以上都不贴合。\n规则（严格）：\n- 最多 8 条，按类别分点；没有证据的类别不要硬凑，宁缺毋滥，没有就给空数组。\n- 只记记录里明确出现的内容，不猜测、不补全；地点、天气、时间、人物以记录原文为准，\n  记录没写就不要写，绝不脑补（例如没写城市就不要写任何城市名）。\n- 活动概览只有应用与窗口标题时，只能概括到该证据能支撑的程度，不推断具体做了什么。\n- 长期偏好/习惯进 profile.md，项目状态进 projects.md，电脑与工具配置进 machine.md，\n  当日小结类进 daily。";
@@ -146,6 +154,7 @@ impl BrainService {
             super::voice::resolve_model_dir(Some(&self.paths.repo_root)),
             callbacks,
         );
+        engine.set_selection(selection_from_cfg(&self.cfg()));
         *self.voice_engine.lock().unwrap() = Some(engine.clone());
         engine
     }
@@ -212,6 +221,9 @@ impl BrainService {
             "activity_collection_enabled": store::collection_enabled(&self.paths, Some(&cfg)),
             "candidates": store::candidates_list(&self.paths).len(),
             "voice_state": voice_state,
+            "tts_engine": store::cfg_str(&cfg, "tts_engine"),
+            "tts_voice": store::cfg_str(&cfg, "tts_voice"),
+            "tts_offline_voice": store::cfg_str(&cfg, "tts_offline_voice"),
             "hotkey": if store::cfg_str(&cfg, "hotkey").is_empty() { "Ctrl+Alt+Space" } else { store::cfg_str(&cfg, "hotkey") },
             "voice_hotkey": if store::cfg_str(&cfg, "voice_hotkey").is_empty() { "Ctrl+Alt+V" } else { store::cfg_str(&cfg, "voice_hotkey") },
             "budget": store::budget_snapshot(&self.paths, &cfg),
@@ -665,10 +677,13 @@ impl BrainService {
         let patch = patch
             .as_object()
             .ok_or_else(|| "settings must be an object".to_string())?;
-        let rules: [(&str, &[&str]); 3] = [
+        let rules: [(&str, &[&str]); 6] = [
             ("language", &["zh", "en"]),
             ("permission_mode", &["full", "approve", "chat"]),
             ("think_level", &["off", "low", "medium", "high"]),
+            ("tts_engine", &["edge", "matcha", "sapi"]),
+            ("tts_voice", super::voice::EDGE_VOICES),
+            ("tts_offline_voice", &["standard", "deep", "bright"]),
         ];
         let mut changed: Vec<(String, Value)> = Vec::new();
         for (key, allowed) in rules {
@@ -710,6 +725,12 @@ impl BrainService {
             .find(|(k, _)| k == "activity_collection_enabled")
         {
             store::set_collection_enabled(&self.paths, v.as_bool().unwrap_or(true));
+        }
+        // 语音选择即时生效：已建引擎直接换选择，不用重启
+        if names.iter().any(|n| n.starts_with("tts_")) {
+            if let Some(engine) = self.voice_engine.lock().unwrap().as_ref() {
+                engine.set_selection(selection_from_cfg(&cfg));
+            }
         }
         names.sort();
         self.emit("settings", json!({"changed": names}));
@@ -760,6 +781,22 @@ impl BrainService {
             self.inner.lock().unwrap().voice_state = "off".into();
         }
         self.public_state()
+    }
+
+    /// 设置试听：用当前（或 body 指定）选择读一句，不改保存的选择。
+    fn voice_preview(self: &Arc<Self>, body: &Value) -> Value {
+        let cfg = self.cfg();
+        let cur = selection_from_cfg(&cfg);
+        let sel = TtsSelection::from_strs(
+            body["tts_engine"].as_str().unwrap_or(&cur.engine),
+            body["tts_voice"].as_str().unwrap_or(&cur.voice),
+            body["tts_offline_voice"].as_str().unwrap_or(&cur.offline),
+        );
+        let engine = self.voice_engine();
+        std::thread::spawn(move || {
+            engine.speak_with("你好，我是主机智能体，这是试听。", Some(sel));
+        });
+        json!({"ok": true})
     }
 
     fn internal_voice_event(&self, body: &Value) -> Value {
@@ -901,6 +938,7 @@ impl BrainService {
             }
             ("POST", "/voice/start") => (200, self.voice_proxy(true, body)),
             ("POST", "/voice/stop") => (200, self.voice_proxy(false, body)),
+            ("POST", "/voice/preview") => (200, self.voice_preview(body)),
             ("POST", "/internal/voice/event") => {
                 (200, self.internal_voice_event(body))
             }

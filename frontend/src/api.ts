@@ -15,6 +15,9 @@ export interface CoreState {
   activity_collection_enabled: boolean;
   candidates: number;
   voice_state: string;
+  tts_engine: "edge" | "matcha" | "sapi";
+  tts_voice: string;
+  tts_offline_voice: "standard" | "deep" | "bright";
   hotkey: string;
   voice_hotkey: string;
   budget: Record<string, unknown>;
@@ -200,6 +203,8 @@ export const api = {
     call<{ ok: boolean; removed: number }>("POST", "/activity/delete", {}),
   voiceStart: () => call<CoreState>("POST", "/voice/start", { source: "frontend" }),
   voiceStop: () => call<CoreState>("POST", "/voice/stop", { source: "frontend" }),
+  voicePreview: (sel: Record<string, unknown>) =>
+    call<{ ok: boolean }>("POST", "/voice/preview", sel),
 };
 
 /** Tauri 窗口控制（浏览器调试时静默跳过）。 */

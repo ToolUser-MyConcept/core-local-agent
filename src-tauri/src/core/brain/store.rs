@@ -97,6 +97,9 @@ pub fn config_defaults(repo_root: &Path) -> Map<String, Value> {
     put("command_timeout", json!(60));
     put("mcp_servers", json!({}));
     put("language", json!("zh"));
+    put("tts_engine", json!("edge"));
+    put("tts_voice", json!("zh-CN-XiaoxiaoNeural"));
+    put("tts_offline_voice", json!("standard"));
     put("activity_collection_enabled", json!(true));
     put("activity_retention_days", json!(7));
     put("llm_budget_per_minute", json!(15));
@@ -151,6 +154,15 @@ pub fn resolve_config(cfg: &mut Map<String, Value>, repo_root: &Path) {
     ) {
         cfg.insert("language".into(), json!("zh"));
     }
+    // 语音选择非法值落默认（与 voice::TtsSelection::from_strs 同口径）
+    let sel = super::super::voice::TtsSelection::from_strs(
+        cfg.get("tts_engine").and_then(|v| v.as_str()).unwrap_or(""),
+        cfg.get("tts_voice").and_then(|v| v.as_str()).unwrap_or(""),
+        cfg.get("tts_offline_voice").and_then(|v| v.as_str()).unwrap_or(""),
+    );
+    cfg.insert("tts_engine".into(), json!(sel.engine));
+    cfg.insert("tts_voice".into(), json!(sel.voice));
+    cfg.insert("tts_offline_voice".into(), json!(sel.offline));
     if cfg
         .get("base_url")
         .and_then(|v| v.as_str())
