@@ -5,6 +5,8 @@
   "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
   "language": "zh",
   "permission_mode": "approve",
+  "sandbox_mode": "unrestricted",
+  "approval_policy": "always",
   "hotkey": "Win+`",
   "voice_hotkey": "Ctrl+Alt+V"
 }

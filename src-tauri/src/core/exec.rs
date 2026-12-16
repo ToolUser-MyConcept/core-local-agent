@@ -14,7 +14,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use serde_json::{json, Value};
 
 use super::gate::{DecideRequest, Decision, Gate};
-use super::policy;
+use super::{patch, policy};
 
 const MAX_COMMAND_CHARS: usize = 8_000;
 const MAX_WRITE_CHARS: usize = 200_000;
@@ -48,6 +48,7 @@ impl ExecEngine {
         match route {
             "/exec/command" => self.handle_command(body),
             "/exec/file/write" => self.handle_file_write(body),
+            "/exec/file/patch" => self.handle_file_patch(body),
             "/exec/file/read" => self.handle_file_read(body),
             "/exec/file/list" => self.handle_file_list(body),
             "/exec/file/search" => self.handle_file_search(body),
@@ -294,6 +295,64 @@ impl ExecEngine {
                     &format!("error: {msg}"),
                 );
                 (500, json!({"ok": false, "error": msg}))
+            }
+        }
+    }
+
+    /// 事务补丁：多文件增/改/删整包提交，失败回滚（patch.rs）。
+    /// 每个目标路径先过受保护区硬检，再整包过门控（一次审批）。
+    fn handle_file_patch(&self, body: &Value) -> (u16, Value) {
+        let text = body.get("patch").and_then(Value::as_str).unwrap_or("");
+        let ops = match patch::parse_patch(text) {
+            Ok(ops) => ops,
+            Err(e) => return (400, json!({"ok": false, "error": e})),
+        };
+        let paths: Vec<String> = ops.iter()
+            .map(|o| expand_home_prefix(&o.path, &self.gate.roots.home))
+            .collect();
+        for path in &paths {
+            if let Some(why) = policy::protected_write_reason(path, &self.gate.roots) {
+                let msg = format!("硬拦截：{why}（{path}），整包未执行。");
+                self.gate.audit.write(
+                    "apply_patch", path, "", &format!("hard-denied:{why}"), "");
+                return (403, json!({"ok": false, "error": msg}));
+            }
+        }
+        let detail = ops.iter().zip(&paths).map(|(o, p)| {
+            let verb = match o.kind {
+                patch::OpKind::Add => "新增",
+                patch::OpKind::Update => "修改",
+                patch::OpKind::Delete => "删除",
+            };
+            format!("{verb} {p}")
+        }).collect::<Vec<_>>().join("\n");
+        let decision = self.gate.decide(&DecideRequest {
+            kind: "exec".into(),
+            action: "apply_patch".into(),
+            title: format!("事务补丁（{} 个文件）", ops.len()),
+            detail: detail.clone(),
+            path: paths.first().cloned().unwrap_or_default(),
+            args_text: paths.join(" "),
+            check: "write".into(),
+            ..Default::default()
+        });
+        if !decision.allowed {
+            return denied(decision);
+        }
+        // 路径展开后重组 ops 再执行
+        let ops: Vec<patch::FileOp> = ops.into_iter().zip(&paths)
+            .map(|(mut o, p)| { o.path = p.clone(); o })
+            .collect();
+        match patch::apply_ops(&ops) {
+            Ok(summary) => {
+                audit_result(&self.gate, "apply_patch", &detail, &decision,
+                             &format!("ok: {}", summary.join("；")));
+                (200, json!({"ok": true, "summary": summary}))
+            }
+            Err(e) => {
+                audit_result(&self.gate, "apply_patch", &detail, &decision,
+                             &format!("error: {e}"));
+                (500, json!({"ok": false, "error": e}))
             }
         }
     }

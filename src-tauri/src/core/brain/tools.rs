@@ -1,5 +1,5 @@
 //! 工具分发（换脑子第一阶段）：tools.py 等价。
-//! 14 个工具规格/描述与 Python 版逐字一致；仅聊天档不暴露 9 个；
+//! 15 个工具规格（原 14 个与 Python 版逐字一致 + 事务补丁）；仅聊天档不暴露 10 个；
 //! 参数校验在执行层（不信任模型）；结果脱敏 + 20000 字符上限。
 //! 文件/命令走 Rust 执行引擎（门控在内）；MCP/联网走 brain 子模块；
 //! 看屏幕/接管本阶段不迁，桥回 Python 服务（computer 回调注入）。
@@ -19,9 +19,10 @@ const MAX_TOOL_OUTPUT: usize = 20000;
 const MAX_ARG_STRING: usize = 8000;
 const MAX_CONTENT_STRING: usize = 200000;
 
-pub const CHAT_DENIED: [&str; 9] = [
+pub const CHAT_DENIED: [&str; 10] = [
     "run_command",
     "write_file",
+    "apply_patch",
     "mcp_call",
     "take_over_computer",
     "look_at_screen",
@@ -58,6 +59,7 @@ fn all_specs() -> &'static Vec<Value> {
 {"name":"web_fetch","description":"抓取一个网页的正文文本（截断）。只读，不需要审批。搜索结果摘要不够时，用它打开具体链接看详情。","schema":{"type":"object","properties":{"url":{"type":"string","description":"网页完整链接"},"max_chars":{"type":"integer","minimum":500,"maximum":20000,"description":"最多返回字符数，默认 6000"}},"required":["url"]}},
 {"name":"run_command","description":"在本机运行一条 PowerShell 命令并返回输出。执行类工具，受权限档位约束（需审批档会先弹确认）。改注册表/系统设置/关机等系统级操作会被硬拦截，不要尝试。","schema":{"type":"object","properties":{"command":{"type":"string","description":"PowerShell 命令"},"timeout":{"type":"integer","minimum":5,"maximum":600,"description":"超时秒数，默认 60，最大 600"}},"required":["command"]}},
 {"name":"write_file","description":"写入或追加文本文件。执行类工具，受权限档位约束。默认可写范围为程序根目录，范围外审批时会特别标注；系统目录和管家配置文件硬拦截。","schema":{"type":"object","properties":{"path":{"type":"string","description":"文件完整路径"},"content":{"type":"string","description":"要写入的文本内容"},"append":{"type":"boolean","description":"true=追加，false=覆盖，默认 false"}},"required":["path","content"]}},
+{"name":"apply_patch","description":"事务补丁：多文件增/改/删一次提交，任一失败整包回滚不留半成品。改多个文件或精确改文件局部时优先用它，不要用 write_file 整文件覆写。语法：首行 === patch ===，末行 === end ===；新增文件 --- add: 完整路径 后每行 +内容；改文件 --- update: 完整路径 后用空格开头上下文行、-删除行、+新增行（上下文+删除行须在原文唯一出现，可加 @@ 锚点行缩小范围）；删文件 --- delete: 完整路径。执行类工具，受权限约束，整包只审批一次。","schema":{"type":"object","properties":{"patch":{"type":"string","description":"完整补丁文本"}},"required":["patch"]}},
 {"name":"mcp_list_tools","description":"列出已预装固定版本 MCP server 及其工具与权限标签。只读固定清单，不启动或下载程序，不需要审批。","schema":{"type":"object","properties":{"server":{"type":"string","description":"只看某个 server，可省略"}}}},
 {"name":"mcp_call","description":"调用某个 MCP server 的工具。执行类工具，受权限档位约束。先用 mcp_list_tools 看有哪些工具和参数。","schema":{"type":"object","properties":{"server":{"type":"string","description":"MCP server 名字"},"tool":{"type":"string","description":"工具名"},"arguments":{"type":"object","description":"工具参数对象"}},"required":["server","tool"]}},
 {"name":"look_at_screen","description":"截一张当前屏幕的图并回答关于屏幕内容的问题。只读，不动鼠标键盘。用户问'屏幕上有什么/这个窗口写了什么'时用它。每用一次吃一次模型额度。","schema":{"type":"object","properties":{"question":{"type":"string","description":"想问屏幕的什么问题"}}}},
@@ -105,7 +107,7 @@ fn validate_args(name: &str, args: &Value) -> Result<Map<String, Value>, String>
                 let s = v
                     .as_str()
                     .ok_or_else(|| format!("参数 {key} 必须是字符串"))?;
-                let cap = if key == "content" {
+                let cap = if key == "content" || key == "patch" {
                     MAX_CONTENT_STRING
                 } else {
                     MAX_ARG_STRING
@@ -496,6 +498,24 @@ fn write_file(ctx: &ToolContext, args: &Map<String, Value>) -> String {
     )
 }
 
+fn apply_patch_tool(ctx: &ToolContext, args: &Map<String, Value>) -> String {
+    let text = arg_str(args, "patch");
+    if text.trim().is_empty() {
+        return "补丁为空".into();
+    }
+    let (_code, rust) = ctx.exec.handle("/exec/file/patch", &json!({"patch": text}));
+    if rust["ok"].as_bool() != Some(true) {
+        return rust["error"]
+            .as_str()
+            .unwrap_or("已被 Rust 核心拒绝。")
+            .to_string();
+    }
+    let summary: Vec<String> = rust["summary"].as_array()
+        .map(|a| a.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
+        .unwrap_or_default();
+    format!("补丁已整包提交：\n{}", summary.join("\n"))
+}
+
 fn dispatch(ctx: &ToolContext, name: &str, args: &Map<String, Value>) -> String {
     match name {
         "get_activity" => {
@@ -541,6 +561,7 @@ fn dispatch(ctx: &ToolContext, name: &str, args: &Map<String, Value>) -> String 
         }
         "run_command" => run_command(ctx, args),
         "write_file" => write_file(ctx, args),
+        "apply_patch" => apply_patch_tool(ctx, args),
         "mcp_list_tools" => ctx.mcp.list_tools(
             ctx.paths,
             ctx.cfg,
@@ -678,7 +699,7 @@ mod tests {
     #[test]
     fn validation_and_append_candidate() {
         let (paths, cfg, gate, exec, mcp) = fixture("approve");
-        assert_eq!(tool_specs(&cfg).len(), 14);
+        assert_eq!(tool_specs(&cfg).len(), 15);
         let ctx = ToolContext {
             paths: &paths,
             cfg: &cfg,

@@ -12,6 +12,7 @@ pub mod brain;
 pub mod autostart;
 pub mod exec;
 pub mod gate;
+pub mod patch;
 pub mod policy;
 pub mod rules;
 pub mod scheduler;

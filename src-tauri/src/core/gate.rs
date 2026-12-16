@@ -403,7 +403,16 @@ impl Gate {
             SandboxMode::ReadOnly => false,
             SandboxMode::Workspace => {
                 if !req.path.is_empty() {
-                    return under_any(&req.path, &axes.write_roots);
+                    if !under_any(&req.path, &axes.write_roots) {
+                        return false;
+                    }
+                    // 多文件补丁：args_text 带全部路径，逐个查
+                    if req.action == "apply_patch" {
+                        return extract_drive_paths(&req.args_text)
+                            .iter()
+                            .all(|p| under_any(p, &axes.write_roots));
+                    }
+                    return true;
                 }
                 let text = if !req.command.is_empty() {
                     &req.command

@@ -71,7 +71,7 @@ pub const PROTECTED_WRITE_ROOTS: &[Rule] = &[
 
 /// 仅聊天档关闭的工具（执行/截图/联网/写记忆/MCP）。
 pub const CHAT_DENIED_TOOLS: &[&str] = &[
-    "run_command", "write_file", "mcp_call", "take_over_computer",
+    "run_command", "write_file", "apply_patch", "mcp_call", "take_over_computer",
     "look_at_screen", "web_search", "web_fetch", "append_memory",
     "mcp_list_tools",
 ];
