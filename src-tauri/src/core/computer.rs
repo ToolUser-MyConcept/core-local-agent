@@ -419,10 +419,14 @@ fn key_vk(name: &str) -> Option<u16> {
         "pageup" | "page_up" => 0x21,
         "pagedown" | "page_down" => 0x22,
         "insert" => 0x2D,
-        "ctrl" | "control" => 0x11,
-        "alt" => 0x12,
-        "shift" => 0x10,
-        "win" | "meta" | "super" => 0x5B,
+        "ctrl" | "control" | "ctrl_l" | "control_l" => 0x11,
+        "ctrl_r" | "control_r" => 0xA3,
+        "alt" | "alt_l" => 0x12,
+        "alt_r" => 0xA5,
+        "shift" | "shift_l" => 0x10,
+        "shift_r" => 0xA1,
+        "win" | "meta" | "super" | "super_l" | "meta_l" | "win_l" => 0x5B,
+        "super_r" | "meta_r" | "win_r" => 0x5C,
         "capslock" => 0x14,
         "printscreen" => 0x2C,
         "pause" => 0x13,
@@ -2127,15 +2131,27 @@ fn post_json(
 }
 
 fn post_interactions(cfg: &Map<String, Value>, payload: &Value) -> Result<Value, ApiError> {
-    budget_gate(cfg).map_err(|message| ApiError {
-        message,
-        injection: false,
-    })?;
     let headers = vec![
         ("x-goog-api-key".to_string(), api_key(cfg)),
         ("Content-Type".to_string(), "application/json".to_string()),
     ];
-    post_json(&interactions_url(), &headers, payload, 180, "Computer Use")
+    // 503 高需求是暂时性的：退避重试 3 次（5/15/30 秒），别让整轮接管直接死。
+    // 2026-12-16 实测美国白天高峰连续 503，2 次短退避不够。
+    let mut attempt = 0;
+    loop {
+        budget_gate(cfg).map_err(|message| ApiError {
+            message,
+            injection: false,
+        })?;
+        match post_json(&interactions_url(), &headers, payload, 180, "Computer Use") {
+            Ok(data) => return Ok(data),
+            Err(e) if e.message.contains("HTTP 503") && attempt < 3 => {
+                attempt += 1;
+                std::thread::sleep(Duration::from_secs([5, 15, 30][attempt - 1]));
+            }
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 /// 注入检测误拦处理：被拦且用户确认后，本次任务内关闭检测重试一次

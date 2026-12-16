@@ -434,10 +434,57 @@ fn approval_decide(state: State<ShellState>, id: String, approved: bool) -> bool
         .unwrap_or(false)
 }
 
+/// 居中坐标纯计算：窗口左上角 = 显示器原点 + (显示器尺寸-窗口尺寸)/2。
+fn centered_top_left(
+    mon_x: i32,
+    mon_y: i32,
+    mon_w: u32,
+    mon_h: u32,
+    win_w: u32,
+    win_h: u32,
+) -> (i32, i32) {
+    (
+        mon_x + (mon_w as i32 - win_w as i32) / 2,
+        mon_y + (mon_h as i32 - win_h as i32) / 2,
+    )
+}
+
+/// 所有弹出的请求窗放屏幕正中间（用户 2026-12-16 定）：
+/// 多屏时以鼠标所在屏为当前屏，找不到退回窗口当前屏/主屏。
+/// 每次弹出都重新居中，窗口被拖走或换屏后下次仍回正中。
+fn center_on_current_monitor(win: &tauri::WebviewWindow) {
+    let monitors = win.available_monitors().unwrap_or_default();
+    let cursor = win.cursor_position().ok();
+    let monitor = cursor
+        .and_then(|c| {
+            monitors.iter().find(|m| {
+                let p = m.position();
+                let s = m.size();
+                c.x >= p.x as f64
+                    && c.x < (p.x + s.width as i32) as f64
+                    && c.y >= p.y as f64
+                    && c.y < (p.y + s.height as i32) as f64
+            })
+        })
+        .cloned()
+        .or_else(|| win.current_monitor().ok().flatten())
+        .or_else(|| win.primary_monitor().ok().flatten());
+    let Some(monitor) = monitor else { return };
+    let mp = monitor.position();
+    let ms = monitor.size();
+    let ws = win.outer_size().unwrap_or(tauri::PhysicalSize::new(440, 320));
+    let (x, y) = centered_top_left(mp.x, mp.y, ms.width, ms.height, ws.width, ws.height);
+    let _ = win.set_position(tauri::PhysicalPosition::new(x, y));
+}
+
 #[tauri::command]
 fn show_window(app: AppHandle, label: String) {
     resume_webview(&app, &label);
     if let Some(win) = app.get_webview_window(&label) {
+        // 请求/设置类弹窗居中；面板靠右下、语音圆窗记位置，不动。
+        if label == "approval" || label == "settings" {
+            center_on_current_monitor(&win);
+        }
         let _ = win.show();
         let _ = win.set_focus();
     }
@@ -613,17 +660,18 @@ fn start_core_gate() -> Option<(ServiceInfo, Arc<ApprovalRegistry>, Arc<BrainSer
     }
 }
 
-/// 审批请求窗看守：有待审批且面板没露面（收起/语音圆窗）时唤出
-/// 独立请求窗；审批清零后收起。面板可见时用面板内弹窗，不重复弹。
+/// 审批请求窗看守：有待审批就唤出独立请求窗并放当前屏正中间
+/// （用户 2026-12-16 定：所有请求都放屏幕正中间方便观看，
+/// 面板可见时也不再用面板内弹窗）；审批清零后收起。
 fn spawn_approval_watcher(app: AppHandle, approvals: Arc<ApprovalRegistry>) {
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_millis(400));
         let pending = !approvals.pending().is_empty();
-        let main_visible = window_visible(&app, "main");
         let approval_visible = window_visible(&app, "approval");
-        if pending && !main_visible && !approval_visible {
+        if pending && !approval_visible {
             resume_webview(&app, "approval");
             if let Some(w) = app.get_webview_window("approval") {
+                center_on_current_monitor(&w);
                 let _ = w.show();
                 let _ = w.set_focus();
             }
@@ -809,4 +857,20 @@ pub fn run() {
             state.exiting.store(true, Ordering::SeqCst);
         }
     });
+}
+
+#[cfg(test)]
+mod center_tests {
+    use super::centered_top_left;
+
+    #[test]
+    fn centers_on_primary_and_offset_monitor() {
+        // 主屏 2560x1600，审批窗 440x320（物理像素口径）
+        assert_eq!(centered_top_left(0, 0, 2560, 1600, 440, 320), (1060, 640));
+        // 第二屏原点偏移时仍居中于该屏
+        assert_eq!(
+            centered_top_left(2560, -200, 1920, 1080, 440, 320),
+            (2560 + 740, -200 + 380)
+        );
+    }
 }

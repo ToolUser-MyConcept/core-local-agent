@@ -471,21 +471,7 @@ function Panel() {
           </button>
         </footer>
       )}
-      {approval && (
-        <div className="approval-mask">
-          <div className="approval">
-            <h3>{t("approve_title", lang)}</h3>
-            <p className="approval-title">{approval.title}</p>
-            <pre>{approval.detail}</pre>
-            <div className="approval-actions">
-              <button onClick={() => decide(false)}>{t("approve_no", lang)}</button>
-              <button className="primary" onClick={() => decide(true)}>
-                {t("approve_yes", lang)}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      {/* 审批一律走屏幕正中间的独立请求窗（2026-12-16 用户定），面板内不再弹 */}
     </div>
   );
 }
