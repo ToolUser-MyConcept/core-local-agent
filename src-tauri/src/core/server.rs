@@ -43,6 +43,7 @@ fn is_brain_route(route: &str) -> bool {
             | "/suggestions"
             | "/voice/start"
             | "/voice/stop"
+            | "/voice/preview"
             | "/internal/voice/event"
     )
 }
@@ -245,4 +246,19 @@ pub fn start(gate: Arc<Gate>, scheduler: Arc<Scheduler>, token: String) -> std::
         }
     });
     Ok(CoreServer { port, token, brain })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_brain_route;
+
+    #[test]
+    fn voice_preview_is_brain_route() {
+        // 2026-12-16 设置试听静默 404 根因：brain.handle 有路由，
+        // 但 is_brain_route 白名单漏了 /voice/preview，请求落到 404。
+        assert!(is_brain_route("/voice/preview"));
+        assert!(is_brain_route("/voice/start"));
+        assert!(is_brain_route("/voice/stop"));
+        assert!(!is_brain_route("/voice/unknown"));
+    }
 }

@@ -1937,7 +1937,7 @@ mod win {
     /// 按所选顺序逐路合成，失败记日志回退下一路。
     fn synth_sentence(
         shared: &Arc<Shared>,
-        models: Option<&Models>,
+        models: &mut Option<Arc<Models>>,
         sentence: &str,
         sel: &TtsSelection,
     ) -> Result<Vec<f32>, String> {
@@ -1945,10 +1945,22 @@ mod win {
         for engine in sel.fallback_order() {
             let result = match engine {
                 "edge" => synth_edge(shared, sentence, &sel.voice),
-                "matcha" => match models {
-                    Some(m) => synth_matcha(m, sentence, sel.offline_pitch()),
-                    None => Err("离线模型未加载".into()),
-                },
+                "matcha" => {
+                    // 懒加载：只有真正走到离线路才加载全部模型，
+                    // edge/系统语音试听不再先等约 9 秒模型加载。
+                    if models.is_none() {
+                        match load_models(shared) {
+                            Ok(m) => *models = Some(m),
+                            Err(e) => {
+                                vlog(&format!("voice models unavailable: {e}"));
+                            }
+                        }
+                    }
+                    match models.as_deref() {
+                        Some(m) => synth_matcha(m, sentence, sel.offline_pitch()),
+                        None => Err("离线模型未加载".into()),
+                    }
+                }
                 _ => synth_sapi(sentence),
             };
             match result {
@@ -1977,19 +1989,15 @@ mod win {
         // 串行化 speak：上一段没播完/没被打断前，下一段排队（Python 版
         // 会交叠，Rust 侧收紧，防两路合成抢播放缓冲）
         let _speak_guard = shared.speak_lock.lock().unwrap();
-        // 模型加载失败不直接哑：edge/系统语音两路不依赖本机模型，
-        // 只有离线路需要；回退链会跳过离线。
-        let models = match load_models(shared) {
-            Ok(m) => Some(m),
-            Err(e) => {
-                vlog(&format!("voice models unavailable: {e}"));
-                None
-            }
-        };
+        // 不预加载模型：edge/系统语音不依赖本机模型，离线路在
+        // synth_sentence 里懒加载（设置试听首次点击不再等模型加载，
+        // 且 speak 日志立即落盘便于排查请求是否到达）。
+        let models = shared.models.lock().unwrap().clone();
         let sentences = split_sentences(&clean_for_tts(text), 60);
         vlog(&format!(
-            "speak sentences={} text={:?}",
+            "speak sentences={} engine={} text={:?}",
             sentences.len(),
+            sel.engine,
             text.chars().take(120).collect::<String>()
         ));
         if sentences.is_empty() {
@@ -2100,7 +2108,7 @@ mod win {
         let (tx, rx) = mpsc::sync_channel::<Option<Vec<f32>>>(2);
         {
             let shared = shared.clone();
-            let models = models.clone();
+            let mut models = models.clone();
             let sel = sel.clone();
             std::thread::Builder::new()
                 .name("voice-tts".into())
@@ -2109,7 +2117,7 @@ mod win {
                         if shared.play_stop.load(Ordering::SeqCst) {
                             break;
                         }
-                        let samples = match synth_sentence(&shared, models.as_deref(), sentence, &sel) {
+                        let samples = match synth_sentence(&shared, &mut models, sentence, &sel) {
                             Ok(s) => s,
                             Err(e) => {
                                 vlog(&format!("tts synth error {e}"));

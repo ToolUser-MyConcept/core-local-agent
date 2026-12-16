@@ -515,6 +515,7 @@ function Settings() {
   const [candsOpen, setCandsOpen] = useState(false);
   const [candCat, setCandCat] = useState("全部");
   const [modelInput, setModelInput] = useState("");
+  const [ttsMsg, setTtsMsg] = useState("");
   const [autostart, setAutostart] = useState<boolean | null>(null);
   useEffect(() => {
     autostartStatus().then(setAutostart).catch(() => setAutostart(null));
@@ -563,6 +564,20 @@ function Settings() {
       setKeyMsg(err instanceof Error ? err.message : String(err));
     } finally {
       setVerifying(false);
+    }
+  };
+
+  // 试听必须有反馈：请求失败（如路由 404）不能静默没反应。
+  const preview = async (sel: Record<string, unknown>) => {
+    setTtsMsg(lang === "zh" ? "试听中…" : "Playing…");
+    try {
+      await api.voicePreview(sel);
+      setTtsMsg(lang === "zh" ? "正在播放试听" : "Preview playing");
+    } catch (err) {
+      setTtsMsg(
+        (lang === "zh" ? "试听失败：" : "Preview failed: ") +
+          (err instanceof Error ? err.message : String(err)),
+      );
     }
   };
 
@@ -674,10 +689,7 @@ function Settings() {
             </select>
             <button
               onClick={() =>
-                api.voicePreview({
-                  tts_engine: "edge",
-                  tts_voice: state.tts_voice,
-                })
+                preview({ tts_engine: "edge", tts_voice: state.tts_voice })
               }
             >
               {t("tts_preview", lang)}
@@ -700,7 +712,7 @@ function Settings() {
               </select>
               <button
                 onClick={() =>
-                  api.voicePreview({
+                  preview({
                     tts_engine: "matcha",
                     tts_offline_voice: state.tts_offline_voice,
                   })
@@ -715,15 +727,14 @@ function Settings() {
         {state.tts_engine === "sapi" && (
           <>
             <div className="row">
-              <button
-                onClick={() => api.voicePreview({ tts_engine: "sapi" })}
-              >
+              <button onClick={() => preview({ tts_engine: "sapi" })}>
                 {t("tts_preview", lang)}
               </button>
             </div>
             <p className="note">{t("tts_sapi_note", lang)}</p>
           </>
         )}
+        {ttsMsg && <p className="note">{ttsMsg}</p>}
       </section>
 
       <section className="card">
