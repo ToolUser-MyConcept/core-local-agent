@@ -622,6 +622,11 @@ fn home_dir() -> PathBuf {
 fn start_core_gate() -> Option<(ServiceInfo, Arc<ApprovalRegistry>, Arc<BrainService>)> {
     let root = repo_root()?;
     let home = home_dir();
+    // API key 明文迁移（DPAPI）：启动即执行，不等前端轮询
+    {
+        let paths = core::brain::store::Paths::new(home.clone(), root.clone());
+        let _ = core::brain::store::load_config(&paths);
+    }
     let roots = Roots::new(home.clone(), root);
     let agent_dir = home.join(".wbagent");
     let approvals = Arc::new(ApprovalRegistry::new());

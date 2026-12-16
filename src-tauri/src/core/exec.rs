@@ -1110,6 +1110,10 @@ fn run_process(mut cmd: Command, timeout: Duration) -> std::io::Result<ProcessRe
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = cmd.spawn()?;
+    // Windows Job Object：子进程整棵树绑定，超时/结束时整树终止，
+    // 后代进程不能脱离继续写文件或占网络（KILL_ON_JOB_CLOSE）。
+    #[cfg(windows)]
+    let job = job::Job::attach(&child);
     let stdout = child
         .stdout
         .take()
@@ -1135,6 +1139,10 @@ fn run_process(mut cmd: Command, timeout: Duration) -> std::io::Result<ProcessRe
         }
         if started.elapsed() >= timeout {
             timed_out = true;
+            #[cfg(windows)]
+            if let Some(j) = &job {
+                j.terminate();
+            }
             let _ = child.kill();
             let _ = child.wait();
             break None;
@@ -1142,6 +1150,10 @@ fn run_process(mut cmd: Command, timeout: Duration) -> std::io::Result<ProcessRe
         thread::sleep(Duration::from_millis(20));
     };
 
+    // 主进程已结束：关闭 Job 杀掉仍握着管道的后代，避免 join 挂死，
+    // 也保证命令派生的后台进程不脱离本次执行存活。
+    #[cfg(windows)]
+    drop(job);
     let stdout = stdout_thread.join().unwrap_or_default();
     let stderr = stderr_thread.join().unwrap_or_default();
     Ok(ProcessResult {
@@ -1150,6 +1162,113 @@ fn run_process(mut cmd: Command, timeout: Duration) -> std::io::Result<ProcessRe
         stdout,
         stderr,
     })
+}
+
+
+// ---------------------------------------------------------- Job Object
+#[cfg(windows)]
+pub(crate) mod job {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+    use std::process::Child;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct ExtendedLimitInfo {
+        basic: BasicLimitInfo,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct BasicLimitInfo {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateJobObjectW(attrs: *mut c_void, name: *const u16) -> *mut c_void;
+        fn SetInformationJobObject(
+            job: *mut c_void,
+            class: i32,
+            info: *mut c_void,
+            len: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
+        fn TerminateJobObject(job: *mut c_void, exit_code: u32) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+        fn GetLastError() -> u32;
+    }
+
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: i32 = 9;
+
+    pub struct Job(*mut c_void);
+    // 句柄只在本线程内使用（run_process 同步执行），跨线程不共享。
+    unsafe impl Send for Job {}
+
+    impl Job {
+        pub fn attach(child: &Child) -> Option<Job> {
+            unsafe {
+                let handle = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
+                if handle.is_null() {
+                    return None;
+                }
+                let mut info = ExtendedLimitInfo::default();
+                info.basic.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                let ok = SetInformationJobObject(
+                    handle,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                    &mut info as *mut _ as *mut c_void,
+                    std::mem::size_of::<ExtendedLimitInfo>() as u32,
+                );
+                if ok == 0 {
+                    eprintln!("job setinfo failed err={}", GetLastError());
+                    CloseHandle(handle);
+                    return None;
+                }
+                if AssignProcessToJobObject(handle, child.as_raw_handle() as *mut c_void) == 0 {
+                    eprintln!("job assign failed err={}", GetLastError());
+                    CloseHandle(handle);
+                    return None;
+                }
+                Some(Job(handle))
+            }
+        }
+        pub fn terminate(&self) {
+            unsafe { TerminateJobObject(self.0, 1) };
+        }
+    }
+
+    impl Drop for Job {
+        fn drop(&mut self) {
+            // KILL_ON_JOB_CLOSE：关句柄即整树终止
+            unsafe { CloseHandle(self.0) };
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -1990,6 +2109,29 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn timeout_kills_whole_process_tree() {
+        // 父 PowerShell 派生子进程 3 秒后写文件，自身睡 30 秒；
+        // 1 秒超时后整树应被 Job Object 终止，文件永不出现。
+        let dir = std::env::temp_dir().join(format!("core-job-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("descendant-wrote.txt");
+        let script = format!(
+            "Start-Process powershell -ArgumentList '-NoProfile','-Command',\"Start-Sleep 3; Set-Content -Path '{}' -Value x\" -WindowStyle Hidden; Start-Sleep 30",
+            marker.display()
+        );
+        let mut cmd = Command::new("powershell.exe");
+        cmd.args(["-NoProfile", "-Command", &script]);
+        configure_no_window(&mut cmd);
+        let r = run_process(cmd, Duration::from_secs(1)).unwrap();
+        assert!(r.timed_out);
+        thread::sleep(Duration::from_secs(4));
+        assert!(!marker.exists(), "后代进程应在超时后被整树终止");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     fn gate_with_mode(mode: &str) -> (Arc<Gate>, TempDir) {

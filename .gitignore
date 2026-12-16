@@ -12,12 +12,21 @@ config.json.bak*
 # 个人记忆（含私人内容，默认不入库）
 Core/记忆/
 
-# 模型与工具大文件（MCP 固定清单例外）
+# 模型与工具大文件（MCP 固定清单与锁文件例外：本体不入库，锁文件入库）
 models/
 tools/*
 !tools/mcp
 tools/mcp/*
 !tools/mcp/manifest.json
+!tools/mcp/filesystem
+tools/mcp/filesystem/*
+!tools/mcp/filesystem/package.json
+!tools/mcp/filesystem/package-lock.json
+!tools/mcp/python
+tools/mcp/python/*
+!tools/mcp/python/pyproject.toml
+!tools/mcp/python/uv.lock
+!tools/mcp/python/requirements.txt
 backup/
 
 # WebView2 运行时档案（含 Cookie/历史，绝不入库）

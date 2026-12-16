@@ -34,7 +34,7 @@ powershell -ExecutionPolicy Bypass -File install.ps1
 ```
 
 安装脚本下载语音模型（约 400MB，只需一次；不需要语音可跳过，
-聊天不受影响）、预装固定版本 MCP server（需 Node + Python 3.11+，
+聊天不受影响）、预装固定版本 MCP server（需 Node + Python 3.14，
 仅 MCP 的 fetch/time/search 三个 server 本身是 Python 包）、
 在 `%USERPROFILE%\.wbagent\` 生成示例配置。
 
@@ -62,7 +62,26 @@ powershell -ExecutionPolicy Bypass -File install.ps1
 - 默认每次问；自身源码/配置/审计/soul/正式记忆模型不可写（路径级策略）
 - 敏感文件拒绝读取，web_fetch 禁本机/内网，截图需确认
 - 输入硬上限在执行层写死，模型参数调不高
+- 命令与 MCP 子进程绑 Windows Job Object，超时/结束整棵进程树终止，后代不脱离存活
+- API key 以 DPAPI（当前 Windows 用户）加密存 config.json（`api_key_dpapi`），旧明文首次启动自动迁移清除
 - 这是应用层策略，不是系统隔离：「不问」请只在你信任的场景开启
+
+## 供应链校验
+
+[![CI](https://github.com/ToolUser-MyConcept/core-local-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/ToolUser-MyConcept/core-local-agent/actions/workflows/ci.yml)
+
+- **语音模型**：`scripts/download_models.ps1` 里每个文件钉死 SHA256
+  （来源与日期写在脚本头），下载后先校验再解压/落位，已存在的文件
+  也校验，失败删除并报错。
+- **MCP**：锁文件入库（`tools/mcp/filesystem/package-lock.json`、
+  `tools/mcp/python/uv.lock` + 全量钉版带哈希的 `requirements.txt`），
+  安装只走 `npm ci` 与 `pip install --require-hashes`；
+  `manifest.json` 哈希是仓库钉死的信任锚，装前装后逐文件校验，
+  不符报错停，脚本不会重算哈希自动认证。
+- **Rust / 前端**：`src-tauri/Cargo.lock` 与
+  `frontend/package-lock.json` 入库；CI（Windows，push/PR 触发）
+  跑 `npm ci` + 前端构建 + `cargo test --locked`，actions 钉死
+  commit SHA，锁文件漂移即失败。
 
 ## 许可证
 

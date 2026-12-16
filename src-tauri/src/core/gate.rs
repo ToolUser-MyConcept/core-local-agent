@@ -132,7 +132,7 @@ pub fn read_axes(config_path: &PathBuf, repo_root: &std::path::Path) -> Axes {
     let mut approval = None;
     let mut write_roots: Vec<String> = Vec::new();
     if let Ok(text) = std::fs::read_to_string(config_path) {
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(text.trim_start_matches('\u{feff}')) {
             sandbox = v.get("sandbox_mode").and_then(|x| x.as_str())
                 .and_then(SandboxMode::parse);
             approval = v.get("approval_policy").and_then(|x| x.as_str())
@@ -160,7 +160,7 @@ pub fn read_axes(config_path: &PathBuf, repo_root: &std::path::Path) -> Axes {
 /// 只读 permission_mode 一个字段；读不到按 approve（最严的可用档）。
 pub fn read_mode(config_path: &PathBuf) -> Mode {
     if let Ok(text) = std::fs::read_to_string(config_path) {
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(text.trim_start_matches('\u{feff}')) {
             if let Some(m) = v.get("permission_mode").and_then(|x| x.as_str()) {
                 return Mode::parse(m);
             }

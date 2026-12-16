@@ -190,6 +190,9 @@ struct McpServer {
     entry: Value,
     mode: String,
     child: Option<Child>,
+    // Windows Job Object：MCP 整棵进程树随 kill/退出终止，不脱离存活
+    #[cfg(windows)]
+    job: Option<super::super::exec::job::Job>,
     stdin: Option<ChildStdin>,
     lines: Option<Receiver<String>>,
     next_id: u64,
@@ -204,6 +207,11 @@ impl McpServer {
     }
 
     fn kill(&mut self) {
+        #[cfg(windows)]
+        if let Some(j) = self.job.take() {
+            j.terminate();
+            drop(j);
+        }
         if let Some(mut c) = self.child.take() {
             let _ = c.kill();
             let _ = c.wait();
@@ -335,6 +343,10 @@ impl McpServer {
                 .spawn()
                 .map_err(|e| format!("MCP server 启动失败: {e}"))?;
             let pid = child.id();
+            #[cfg(windows)]
+            {
+                self.job = super::super::exec::job::Job::attach(&child);
+            }
             self.stdin = child.stdin.take();
             let stdout = child.stdout.take().ok_or("MCP server 无 stdout")?;
             let (tx, rx) = channel::<String>();
@@ -462,6 +474,8 @@ impl McpClient {
                     entry,
                     mode: cfg_str(cfg, "permission_mode").to_string(),
                     child: None,
+                    #[cfg(windows)]
+                    job: None,
                     stdin: None,
                     lines: None,
                     next_id: 0,

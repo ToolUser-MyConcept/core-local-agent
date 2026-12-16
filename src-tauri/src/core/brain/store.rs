@@ -175,10 +175,40 @@ pub fn resolve_config(cfg: &mut Map<String, Value>, repo_root: &Path) {
 
 pub fn load_config(paths: &Paths) -> Map<String, Value> {
     let mut cfg = config_defaults(&paths.repo_root);
+    let mut file_obj: Option<Map<String, Value>> = None;
     if let Ok(text) = std::fs::read_to_string(&paths.config_path) {
-        if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&text) {
+        // PowerShell/记事本写出的 config 带 UTF-8 BOM，serde_json 不认，
+        // 不剥会整份配置静默失效（实测日常版中招）。
+        let text = text.trim_start_matches('\u{feff}');
+        if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(text) {
+            file_obj = Some(obj.clone());
             for (k, v) in obj {
                 cfg.insert(k, v);
+            }
+        }
+    }
+    // 凭据加密（Windows DPAPI，当前用户绑定）：文件里只存
+    // api_key_dpapi 密文，内存里还原为 api_key 供调用方使用。
+    // 旧版明文 api_key 首次读到即迁移：加密落盘并清除明文。
+    let plain = cfg_str(&cfg, "api_key").to_string();
+    if !plain.is_empty() {
+        if let Some(blob) = dpapi_protect_b64(&plain) {
+            if let Some(mut obj) = file_obj {
+                obj.insert("api_key".into(), json!(""));
+                obj.insert("api_key_dpapi".into(), json!(blob));
+                let r = write_config_obj(paths, &obj);
+                let _ = std::fs::write(
+                    paths.agent_dir.join("dpapi_migration.log"),
+                    format!("migrated={} err={:?}\n", r.is_ok(), r.err()),
+                );
+            }
+            cfg.insert("api_key_dpapi".into(), json!(blob));
+        }
+    } else {
+        let blob = cfg_str(&cfg, "api_key_dpapi").to_string();
+        if !blob.is_empty() {
+            if let Some(key) = dpapi_unprotect_b64(&blob) {
+                cfg.insert("api_key".into(), json!(key));
             }
         }
     }
@@ -186,11 +216,202 @@ pub fn load_config(paths: &Paths) -> Map<String, Value> {
     cfg
 }
 
-pub fn save_config(paths: &Paths, cfg: &Map<String, Value>) -> Result<(), String> {
+fn write_config_obj(paths: &Paths, obj: &Map<String, Value>) -> Result<(), String> {
     std::fs::create_dir_all(&paths.agent_dir).map_err(|e| e.to_string())?;
-    let text = serde_json::to_string_pretty(&Value::Object(cfg.clone()))
+    let text = serde_json::to_string_pretty(&Value::Object(obj.clone()))
         .map_err(|e| e.to_string())?;
     std::fs::write(&paths.config_path, text).map_err(|e| e.to_string())
+}
+
+pub fn save_config(paths: &Paths, cfg: &Map<String, Value>) -> Result<(), String> {
+    let mut obj = cfg.clone();
+    let plain = cfg_str(&obj, "api_key").to_string();
+    if !plain.is_empty() {
+        match dpapi_protect_b64(&plain) {
+            Some(blob) => {
+                obj.insert("api_key".into(), json!(""));
+                obj.insert("api_key_dpapi".into(), json!(blob));
+            }
+            None => {
+                // Windows 上加密失败绝不回退明文落盘
+                #[cfg(windows)]
+                return Err("API key 加密失败，未保存".to_string());
+            }
+        }
+    }
+    write_config_obj(paths, &obj)
+}
+
+// ---------------------------------------------------------- DPAPI 凭据
+// Windows: CryptProtectData（当前用户）加密后 base64 存 config；
+// 非 Windows 无 DPAPI，返回 None（开发环境明文，发布目标为 Windows）。
+#[cfg(windows)]
+mod dpapi {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    struct DataBlob {
+        cb_data: u32,
+        pb_data: *mut u8,
+    }
+
+    #[link(name = "crypt32")]
+    extern "system" {
+        fn CryptProtectData(
+            data_in: *const DataBlob,
+            descr: *const u16,
+            entropy: *const DataBlob,
+            reserved: *mut c_void,
+            prompt: *mut c_void,
+            flags: u32,
+            data_out: *mut DataBlob,
+        ) -> i32;
+        fn CryptUnprotectData(
+            data_in: *const DataBlob,
+            descr: *mut *mut u16,
+            entropy: *const DataBlob,
+            reserved: *mut c_void,
+            prompt: *mut c_void,
+            flags: u32,
+            data_out: *mut DataBlob,
+        ) -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LocalFree(mem: *mut c_void) -> *mut c_void;
+    }
+
+    const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
+    const ENTROPY: &[u8] = b"core-local-agent api_key v1";
+
+    fn crypt(data: &[u8], protect: bool) -> Option<Vec<u8>> {
+        let in_blob = DataBlob {
+            cb_data: data.len() as u32,
+            pb_data: data.as_ptr() as *mut u8,
+        };
+        let entropy = DataBlob {
+            cb_data: ENTROPY.len() as u32,
+            pb_data: ENTROPY.as_ptr() as *mut u8,
+        };
+        let mut out = DataBlob {
+            cb_data: 0,
+            pb_data: std::ptr::null_mut(),
+        };
+        let ok = unsafe {
+            if protect {
+                CryptProtectData(
+                    &in_blob,
+                    std::ptr::null(),
+                    &entropy,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    CRYPTPROTECT_UI_FORBIDDEN,
+                    &mut out,
+                )
+            } else {
+                CryptUnprotectData(
+                    &in_blob,
+                    std::ptr::null_mut(),
+                    &entropy,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    CRYPTPROTECT_UI_FORBIDDEN,
+                    &mut out,
+                )
+            }
+        };
+        if ok == 0 || out.pb_data.is_null() {
+            return None;
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(out.pb_data, out.cb_data as usize) }
+            .to_vec();
+        unsafe { LocalFree(out.pb_data as *mut c_void) };
+        Some(bytes)
+    }
+
+    pub fn protect(data: &[u8]) -> Option<Vec<u8>> {
+        crypt(data, true)
+    }
+    pub fn unprotect(data: &[u8]) -> Option<Vec<u8>> {
+        crypt(data, false)
+    }
+}
+
+fn b64_encode(bytes: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for c in bytes.chunks(3) {
+        let b = [c[0], *c.get(1).unwrap_or(&0), *c.get(2).unwrap_or(&0)];
+        out.push(T[(b[0] >> 2) as usize] as char);
+        out.push(T[(((b[0] & 3) << 4) | (b[1] >> 4)) as usize] as char);
+        out.push(if c.len() > 1 {
+            T[(((b[1] & 15) << 2) | (b[2] >> 6)) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if c.len() > 2 {
+            T[(b[2] & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn b64_decode(s: &str) -> Option<Vec<u8>> {
+    let mut vals = Vec::new();
+    for ch in s.bytes() {
+        let v = match ch {
+            b'A'..=b'Z' => ch - b'A',
+            b'a'..=b'z' => ch - b'a' + 26,
+            b'0'..=b'9' => ch - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => break,
+            b'\n' | b'\r' | b' ' => continue,
+            _ => return None,
+        };
+        vals.push(v);
+    }
+    let mut out = Vec::new();
+    for c in vals.chunks(4) {
+        if c.len() < 2 {
+            return None;
+        }
+        out.push((c[0] << 2) | (c[1] >> 4));
+        if c.len() > 2 {
+            out.push(((c[1] & 15) << 4) | (c[2] >> 2));
+        }
+        if c.len() > 3 {
+            out.push(((c[2] & 3) << 6) | c[3]);
+        }
+    }
+    Some(out)
+}
+
+fn dpapi_protect_b64(plain: &str) -> Option<String> {
+    #[cfg(windows)]
+    {
+        dpapi::protect(plain.as_bytes()).map(|b| b64_encode(&b))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = plain;
+        None
+    }
+}
+
+fn dpapi_unprotect_b64(blob: &str) -> Option<String> {
+    #[cfg(windows)]
+    {
+        let raw = b64_decode(blob)?;
+        String::from_utf8(dpapi::unprotect(&raw)?).ok()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = blob;
+        None
+    }
 }
 
 pub fn config_ready(cfg: &Map<String, Value>) -> bool {
@@ -1411,6 +1632,34 @@ mod tests {
         assert_eq!(cfg_str(&cfg, "permission_mode"), "approve");
         assert_eq!(cfg_str(&cfg, "model"), "deepseek-flash");
         assert!(!config_ready(&cfg));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn api_key_dpapi_migration_no_plaintext() {
+        let p = tmp_paths("dpapi");
+        std::fs::create_dir_all(&p.agent_dir).unwrap();
+        std::fs::write(
+            &p.config_path,
+            // 带 BOM（PowerShell 写出）也必须能读并迁移
+            format!("\u{feff}{}", json!({"api_key": "sk-test-plaintext", "model": "m", "base_url": "u"})),
+        )
+        .unwrap();
+        let cfg = load_config(&p);
+        assert_eq!(cfg_str(&cfg, "api_key"), "sk-test-plaintext");
+        let on_disk = std::fs::read_to_string(&p.config_path).unwrap();
+        assert!(!on_disk.contains("sk-test-plaintext"), "明文不得留在文件里");
+        assert!(on_disk.contains("api_key_dpapi"));
+        // 再次加载从密文还原
+        let cfg2 = load_config(&p);
+        assert_eq!(cfg_str(&cfg2, "api_key"), "sk-test-plaintext");
+        // save 也不落明文
+        let mut cfg3 = cfg2.clone();
+        cfg3.insert("api_key".into(), json!("sk-new-key"));
+        save_config(&p, &cfg3).unwrap();
+        let on_disk2 = std::fs::read_to_string(&p.config_path).unwrap();
+        assert!(!on_disk2.contains("sk-new-key"));
+        assert_eq!(cfg_str(&load_config(&p), "api_key"), "sk-new-key");
     }
 
     #[test]

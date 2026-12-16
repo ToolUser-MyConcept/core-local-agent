@@ -8,7 +8,7 @@ Set-Location $PSScriptRoot
 Write-Host "== 下载语音模型（约 400MB，只需一次；不需要语音可 Ctrl+C 跳过） =="
 & "$PSScriptRoot\scripts\download_models.ps1"
 
-Write-Host "== 预装 MCP server（需 Node + Python 3.11+） =="
+Write-Host "== 预装 MCP server（需 Node + Python 3.14） =="
 & "$PSScriptRoot\scripts\install_mcp.ps1"
 
 $CfgDir = Join-Path $env:USERPROFILE ".wbagent"

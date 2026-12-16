@@ -44,7 +44,7 @@ powershell -ExecutionPolicy Bypass -File install.ps1
 
 The installer downloads the voice models (~400 MB, once; skip if you do
 not need voice — chat still works), pre-installs the pinned MCP servers
-(Node + Python 3.11+; only the fetch/time/search MCP servers themselves
+(Node + Python 3.14; only the fetch/time/search MCP servers themselves
 are Python packages), and writes a sample config to
 `%USERPROFILE%\.wbagent\`.
 
@@ -79,6 +79,27 @@ search work with other providers.
 - Hard input limits enforced in the execution layer
 - This is application-layer policy, not OS isolation: enable "never ask"
   only in scenarios you trust
+
+## Supply-chain verification
+
+[![CI](https://github.com/ToolUser-MyConcept/core-local-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/ToolUser-MyConcept/core-local-agent/actions/workflows/ci.yml)
+
+- **Voice models**: every file in `scripts/download_models.ps1` is
+  pinned to a SHA256 (sources and dates in the script header).
+  Downloads are verified before extraction/placement, existing files
+  are verified too, and a mismatch deletes the file and stops.
+- **MCP**: lockfiles are committed
+  (`tools/mcp/filesystem/package-lock.json`,
+  `tools/mcp/python/uv.lock` plus a fully pinned, hashed
+  `requirements.txt`). Installs run only `npm ci` and
+  `pip install --require-hashes`; the `manifest.json` hashes are the
+  repo-pinned trust anchor, verified file by file before and after
+  install. The script never recomputes hashes to certify itself.
+- **Rust / frontend**: `src-tauri/Cargo.lock` and
+  `frontend/package-lock.json` are committed. CI (Windows, on
+  push/PR) runs `npm ci`, the frontend build, and
+  `cargo test --locked`, with actions pinned to commit SHAs; lockfile
+  drift fails the build.
 
 ## License
 

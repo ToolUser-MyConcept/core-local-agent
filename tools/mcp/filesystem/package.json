@@ -1,0 +1,8 @@
+{
+    "name":  "core-mcp-filesystem",
+    "private":  true,
+    "version":  "1.0.0",
+    "dependencies":  {
+                         "@modelcontextprotocol/server-filesystem":  "2.4.3"
+                     }
+}
