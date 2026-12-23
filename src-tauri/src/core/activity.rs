@@ -514,7 +514,7 @@ const ERROR_ALREADY_EXISTS: u32 = 183;
 /// 手写 Win32 FFI，风格与 exec.rs 的 `mod win` 一致（不引入新依赖）。
 #[cfg(windows)]
 #[allow(clippy::upper_case_acronyms)]
-mod win {
+pub(crate) mod win {
     use std::ffi::c_void;
 
     pub type Handle = *mut c_void;
@@ -606,6 +606,18 @@ fn proc_info(pid: u32) -> (String, String) {
     {
         return hit;
     }
+    let res = query_process(pid);
+    let mut cache = lock_recover(&PID_CACHE);
+    let map = cache.get_or_insert_with(HashMap::new);
+    if map.len() > 4096 {
+        map.clear();
+    }
+    map.insert(pid, res.clone());
+    res
+}
+
+#[cfg(windows)]
+pub(crate) fn query_process(pid: u32) -> (String, String) {
     let mut exe = String::new();
     if pid != 0 {
         unsafe {
@@ -625,14 +637,7 @@ fn proc_info(pid: u32) -> (String, String) {
         .next()
         .unwrap_or("")
         .to_string();
-    let res = (exe, proc);
-    let mut cache = lock_recover(&PID_CACHE);
-    let map = cache.get_or_insert_with(HashMap::new);
-    if map.len() > 4096 {
-        map.clear();
-    }
-    map.insert(pid, res.clone());
-    res
+    (exe, proc)
 }
 
 #[cfg(windows)]

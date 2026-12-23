@@ -16,6 +16,8 @@ use serde_json::{json, Value};
 use super::gate::{DecideRequest, Decision, Gate};
 use super::{patch, policy};
 
+#[cfg(all(test,windows))]
+pub(crate) const WEIXIN_EXE: &str = r"C:\Program Files\Tencent\Weixin\Weixin.exe";
 const MAX_COMMAND_CHARS: usize = 8_000;
 const MAX_WRITE_CHARS: usize = 200_000;
 const MAX_READ_CHARS: usize = 20_000;
@@ -33,6 +35,14 @@ const MAX_SHOT_WIDTH: u32 = 1_280;
 const MAX_PNG_BYTES: usize = 2_500_000;
 const AUDIT_RESULT_CHARS: usize = 4_000;
 
+// Lives only for one task. Gate checks precede lookup, and writes flush it.
+#[derive(Default)]
+pub struct ReadMemo {
+    entries: std::cell::RefCell<std::collections::VecDeque<(Value,u64,std::time::SystemTime,Value)>>,
+}
+impl ReadMemo {
+    pub fn clear(&self) {self.entries.borrow_mut().clear();}
+}
 pub struct ExecEngine {
     pub gate: Arc<Gate>,
 }
@@ -44,18 +54,77 @@ impl ExecEngine {
 
     /// route 如 `/exec/command`；返回 `(HTTP 状态码, JSON)`。
     pub fn handle(&self, route: &str, body: &Value) -> (u16, Value) {
+        if super::stopped() {return (409,json!({"ok":false,"error":"已停止。"}));}
         let route = route.split('?').next().unwrap_or(route);
         match route {
             "/exec/command" => self.handle_command(body),
             "/exec/file/write" => self.handle_file_write(body),
             "/exec/file/patch" => self.handle_file_patch(body),
-            "/exec/file/read" => self.handle_file_read(body),
+            "/exec/file/read" => self.handle_file_read(body,None),
             "/exec/file/list" => self.handle_file_list(body),
             "/exec/file/search" => self.handle_file_search(body),
             "/exec/screenshot" => self.handle_screenshot(body),
             "/exec/input" => self.handle_input(body),
             _ => (404, json!({"ok": false, "error": "not found"})),
         }
+    }
+
+    // No shell parsing, command endpoint, arbitrary arguments or privilege escalation.
+    // Only the argument-free GUI entry selected from the application inventory.
+    #[cfg(windows)]
+    pub(crate) fn launch_gui(&self, app:&super::brain::apps::AppEntry) -> Result<std::process::Child, String> {
+        if super::stopped() { return Err("任务已停止".into()); }
+        let path=app.path.as_str();
+        let exe=Path::new(path);
+        if !matches!(app.source.as_str(),"desktop"|"startmenu"|"apppaths"|"common"|"registry"|"startapps")
+            || !exe.is_absolute() || path.starts_with(['\\','/']) || !path.to_lowercase().ends_with(".exe")
+            || path.chars().any(char::is_control) || !exe.is_file() {
+            return Err("找不到有效的本地应用入口".into());
+        }
+        let stem=exe.file_stem().unwrap_or_default().to_string_lossy().to_lowercase();
+        if stem.starts_with("unins") || stem.contains("uninstall") || stem.contains("卸载") {
+            return Err("清单中的入口是卸载程序".into());
+        }
+        let detail = format!("Start-Process -FilePath '{}'",path.replace('\'',"''"));
+        let decision = self.gate.decide(&DecideRequest {
+            kind: "exec".into(), action: "run_command".into(), title: format!("打开{}",app.name),
+            detail: detail.clone(), command: detail.clone(), check: "command".into(),
+            ..Default::default()
+        });
+        if !decision.allowed {
+            return Err(denied(decision).1["error"].as_str().unwrap_or("未获批准").into());
+        }
+        // PE OptionalHeader.Subsystem == IMAGE_SUBSYSTEM_WINDOWS_GUI.
+        let gui=(|| -> std::io::Result<bool> {
+            let mut f=File::open(exe)?;
+            let mut word=[0;4];
+            f.read_exact(&mut word)?;
+            if &word[..2]!=b"MZ" {return Ok(false)}
+            f.seek(SeekFrom::Start(60))?;
+            f.read_exact(&mut word)?;
+            let offset=u32::from_le_bytes(word) as u64;
+            f.seek(SeekFrom::Start(offset))?;
+            f.read_exact(&mut word)?;
+            if &word!=b"PE\0\0" {return Ok(false)}
+            f.seek(SeekFrom::Start(offset+92))?;
+            f.read_exact(&mut word[..2])?;
+            Ok(word[..2]==[2,0])
+        })();
+        let result = if !gui.unwrap_or(false) {
+            Err("该入口不是可用的桌面程序".into())
+        } else if super::stopped() {
+            Err("任务已停止".to_owned())
+        } else {
+            Command::new(path).current_dir(Path::new(path).parent().unwrap())
+                .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+                .spawn().map_err(|e| e.to_string())
+        };
+        let status = match &result {
+            Ok(child) => format!("started pid={}", child.id()),
+            Err(e) => format!("error: {e}"),
+        };
+        audit_result(&self.gate, "run_command", &detail, &decision, &status);
+        result
     }
 
     fn handle_command(&self, body: &Value) -> (u16, Value) {
@@ -124,10 +193,14 @@ impl ExecEngine {
                 "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false);$OutputEncoding=[Console]::OutputEncoding;{command}"
             );
             let mut cmd = Command::new("powershell.exe");
-            cmd.args(["-NoProfile", "-NonInteractive", "-Command", &wrapped]);
+            cmd.args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &wrapped]);
             cmd.current_dir(&self.gate.roots.home);
             configure_no_window(&mut cmd);
             match run_process(cmd, Duration::from_secs(timeout_secs)) {
+                Ok(_) if super::stopped() => {
+                    audit_result(&self.gate,action,detail,&decision,"cancelled: 任务已停止");
+                    (409,json!({"ok":false,"error":"任务已停止。"}))
+                }
                 Ok(proc) if proc.timed_out => {
                     let msg = format!("命令执行超时（{timeout_secs} 秒），进程已终止");
                     audit_result(
@@ -258,7 +331,7 @@ impl ExecEngine {
         }
 
         let mut options = OpenOptions::new();
-        options.create(true).write(true);
+        options.create(true).write(true).read(true);
         if append {
             options.append(true);
         } else {
@@ -266,7 +339,19 @@ impl ExecEngine {
         }
         let result = options
             .open(fs_path)
-            .and_then(|mut file| file.write_all(content.as_bytes()));
+            .and_then(|mut file| {
+                use std::io::{Seek,SeekFrom};
+                let start=if append {file.metadata()?.len()} else {0};
+                file.write_all(content.as_bytes())?;
+                file.flush()?;
+                file.seek(SeekFrom::Start(start))?;
+                let mut actual=vec![0u8;content.len()];
+                file.read_exact(&mut actual)?;
+                if actual!=content.as_bytes() || file.metadata()?.len()!=start+content.len() as u64 {
+                    return Err(std::io::Error::other("写入后回读不一致，请检查是否有其他程序同时写入"));
+                }
+                Ok(())
+            });
         match result {
             Ok(()) => {
                 let audit = format!(
@@ -310,14 +395,7 @@ impl ExecEngine {
         let paths: Vec<String> = ops.iter()
             .map(|o| expand_home_prefix(&o.path, &self.gate.roots.home))
             .collect();
-        for path in &paths {
-            if let Some(why) = policy::protected_write_reason(path, &self.gate.roots) {
-                let msg = format!("硬拦截：{why}（{path}），整包未执行。");
-                self.gate.audit.write(
-                    "apply_patch", path, "", &format!("hard-denied:{why}"), "");
-                return (403, json!({"ok": false, "error": msg}));
-            }
-        }
+        // 受保护区/放行名单逐路径判定在 gate（check=patch），整包一次审批
         let detail = ops.iter().zip(&paths).map(|(o, p)| {
             let verb = match o.kind {
                 patch::OpKind::Add => "新增",
@@ -332,8 +410,8 @@ impl ExecEngine {
             title: format!("事务补丁（{} 个文件）", ops.len()),
             detail: detail.clone(),
             path: paths.first().cloned().unwrap_or_default(),
-            args_text: paths.join(" "),
-            check: "write".into(),
+            args_text: paths.join("\n"),
+            check: "patch".into(),
             ..Default::default()
         });
         if !decision.allowed {
@@ -357,7 +435,8 @@ impl ExecEngine {
         }
     }
 
-    fn handle_file_read(&self, body: &Value) -> (u16, Value) {
+    pub fn handle_file_read(&self, body: &Value, memo:Option<&ReadMemo>) -> (u16, Value) {
+        if super::stopped() {return (409,json!({"ok":false,"error":"已停止。"}));}
         let raw_path = body.get("path").and_then(Value::as_str).unwrap_or("");
         let path = expand_home_prefix(raw_path, &self.gate.roots.home);
         let decision = self.gate.decide(&DecideRequest {
@@ -393,8 +472,9 @@ impl ExecEngine {
         let fs_path = Path::new(&path);
         let meta = match fs::metadata(fs_path) {
             Ok(meta) if meta.is_file() => meta,
-            _ => {
-                let msg = "文件不存在或不是普通文件";
+            other => {
+                let missing=matches!(other,Err(ref e) if e.kind()==std::io::ErrorKind::NotFound);
+                let msg = if missing {"文件不存在或不是普通文件"} else {"无法访问文件或不是普通文件"};
                 audit_result(
                     &self.gate,
                     action,
@@ -402,10 +482,29 @@ impl ExecEngine {
                     &decision,
                     &format!("error: {msg}"),
                 );
-                return (404, json!({"ok": false, "error": msg}));
+                return (404, json!({"ok": false, "error": msg,"missing":missing}));
             }
         };
 
+        let stamp=meta.modified().ok();
+        if let (Some(m),Some(t))=(memo,stamp) {
+            if let Some((_,_,_,result))=m.entries.borrow().iter().rev()
+                .find(|(k,n,ts,_)|k==body && *n==meta.len() && *ts==t) {
+                audit_result(&self.gate,action,&path,&decision,"ok: 同任务复用未变化的文件");
+                let mut cached=result.clone();
+                cached["cached"]=json!(true);
+                return (200,cached);
+            }
+        }
+        let finish=|text:String,truncated:bool|{
+            let result=json!({"ok":true,"text":text,"truncated":truncated});
+            if let (Some(m),Some(t))=(memo,stamp) {
+                let mut entries=m.entries.borrow_mut();
+                if entries.len()>=6 {entries.pop_front();}
+                entries.push_back((body.clone(),meta.len(),t,result.clone()));
+            }
+            (200,result)
+        };
         let (file, sample) = match read_file_prefix(fs_path, BINARY_SAMPLE_BYTES) {
             Ok(value) => value,
             Err(err) => {
@@ -432,6 +531,33 @@ impl ExecEngine {
             return (400, json!({"ok": false, "error": msg}));
         }
 
+        let start = clamp_i64(body.get("start_line"), 1, 1, 10_000_000) as usize;
+        let end = clamp_i64(body.get("end_line"), 10_000_000, 1, 10_000_000) as usize;
+        let query = body.get("query").and_then(Value::as_str).unwrap_or("");
+        if start > end || query.len() > 1024 {
+            return (400,json!({"ok":false,"error":"行范围无效或查询过长"}));
+        }
+        if start > 1 || end < 10_000_000 || !query.is_empty() {
+            let mut raw = Vec::new();
+            if let Err(e) = file.take(8*1024*1024).read_to_end(&mut raw) {
+                return (500,json!({"ok":false,"error":e.to_string()}));
+            }
+            let partial = meta.len() > raw.len() as u64;
+            let decoded = String::from_utf8_lossy(&raw);
+            let mut left = max_chars;
+            let mut text = String::new();
+            let mut truncated = partial;
+            for (idx,line) in decoded.lines().enumerate().skip(start-1).take(end-start+1) {
+                if !line.contains(query) { continue; }
+                let row = format!("{}: {}\n",idx+1,line);
+                let n = row.chars().take(left+1).count();
+                text.extend(row.chars().take(left));
+                if n > left { truncated = true; break; }
+                left -= n;
+            }
+            audit_result(&self.gate,action,&path,&decision,"ok: 按行读取");
+            return finish(text,truncated);
+        }
         // 最多读取 max_chars 个 Unicode 字符可能占用的字节；足以完成 UTF-8 lossy 截断。
         let max_bytes = max_chars.saturating_mul(4).saturating_add(4);
         let mut bytes = Vec::new();
@@ -462,10 +588,7 @@ impl ExecEngine {
 
         let audit = format!("ok: 读取 {count} 字符，truncated={truncated}");
         audit_result(&self.gate, action, &path, &decision, &audit);
-        (
-            200,
-            json!({"ok": true, "text": text, "truncated": truncated}),
-        )
+        finish(text,truncated)
     }
 
     fn handle_file_list(&self, body: &Value) -> (u16, Value) {
@@ -1137,7 +1260,7 @@ fn run_process(mut cmd: Command, timeout: Duration) -> std::io::Result<ProcessRe
                 return Err(err);
             }
         }
-        if started.elapsed() >= timeout {
+        if super::stopped() || started.elapsed() >= timeout {
             timed_out = true;
             #[cfg(windows)]
             if let Some(j) = &job {
@@ -2482,6 +2605,15 @@ mod tests {
 
         let (code, _) = engine.handle("/exec/unknown", &json!({}));
         assert_eq!(code, 404);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn weixin_respects_chat_mode() {
+        let (gate, _temp) = gate_with_mode("chat");
+        assert!(ExecEngine::new(gate).launch_gui(&crate::core::brain::apps::AppEntry {
+            name:"微信".into(),path:WEIXIN_EXE.into(),source:"desktop".into(),category:"聊天".into()
+        }).is_err());
     }
 
     #[cfg(windows)]

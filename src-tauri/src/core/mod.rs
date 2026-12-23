@@ -7,6 +7,7 @@
 pub mod activity;
 pub mod audit;
 pub mod computer;
+pub mod freefall;
 pub mod voice;
 pub mod brain;
 pub mod autostart;
@@ -18,3 +19,19 @@ pub mod rules;
 pub mod scheduler;
 pub mod server;
 pub mod watchdog;
+
+// Each chat runs on its own worker thread. Only that worker's operations
+// see its token; background tasks and other conversations stay independent.
+thread_local! {
+    static STOP: std::cell::OnceCell<std::sync::Arc<std::sync::atomic::AtomicBool>> = const { std::cell::OnceCell::new() };
+}
+pub fn bind_stop(flag:std::sync::Arc<std::sync::atomic::AtomicBool>) {
+    STOP.with(|s| { let _=s.set(flag); });
+}
+pub fn stopped()->bool {
+    STOP.with(|s| s.get().is_some_and(|flag|flag.load(std::sync::atomic::Ordering::Acquire)))
+}
+
+pub(crate) fn current_stop_flag() -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+    STOP.with(|s| s.get().cloned())
+}

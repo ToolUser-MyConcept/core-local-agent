@@ -3,8 +3,12 @@
 //!
 //! 流程：截图 -> 模型回结构化动作 -> 本机执行 -> 再截图，直到模型只回文字。
 //! 接管期间屏幕四周呼吸式光晕边框 + 英文提示（鼠标穿透、不抢焦点）；
-//! 用户真实输入（非注入）会让管家暂停，连续 5 秒无人占用后自动继续；
-//! Esc 急停。权限随三档：chat 无此工具；approve 每步审批；full 直接执行。
+//! 用户真实输入（非注入）会让管家进入绿色等待；连续 5 秒无人占用
+//! 后自动继续。绿色等待中用户停顿后再次动鼠标/键盘，或持续使用
+//! 累计超过 2 秒，则退出接管并询问是否继续（2026-12-16 用户定，
+//! 防绿灯死等）。Esc 急停。权限随三档：chat 无此工具；approve 任务开始批一次、
+//! 全程不逐步弹（2026-12-16 用户定）；full 直接执行。发送/删除/
+//! 支付等敏感动作任何档位单独审批。
 //! 模型 safety_decision=require_confirmation 时任何档位都问用户，
 //! blocked 时直接停下。
 //!
@@ -16,7 +20,8 @@
 //! - 输入不再绕 Gate 路由（exec.rs handle_input 每步只过聊天档工具门）：
 //!   本文件内直接 SendInput，坐标走虚拟屏归一化（exec.rs 同算法，
 //!   多屏比 Python 的主屏 0-65535 直映射更准；单屏等价）。审批语义
-//!   由本文件按三档执行（approve 每步问、full 不问、chat 拒绝），
+//!   由本文件按三档执行（approve 任务级批一次、敏感动作单独问、
+//!   full 只问敏感动作、chat 拒绝），
 //!   接线方不要再叠一层每步 Gate 审批，否则双重弹窗。
 //! - 提示层不再用 tkinter：Win32 分层窗口（颜色键透明）+ GDI 绘制，
 //!   50ms 定时器呼吸明暗，截图瞬间隐藏 120ms，与 Python 同行为。
@@ -51,6 +56,10 @@ use serde_json::{json, Map, Value};
 
 use super::audit::AuditLog;
 use super::brain::{llm, store};
+use super::freefall::{
+    format_uia_for_prompt, frame_diff_ratio, gray_thumb, parse_uia_json,
+    resolve_element, LineBuffer, SettleTracker, StreamAction, TakeoverMode, UiaElement,
+};
 use super::policy;
 
 const INTERACTIONS_URL: &str = "https://generativelanguage.googleapis.com/v1/interactions";
@@ -59,6 +68,17 @@ const MIN_SHOT_WIDTH: u32 = 320;
 const MAX_SHOT_WIDTH: u32 = 1280;
 const MAX_SHOT_BYTES: usize = 2_500_000;
 const IDLE_RESUME_MS: u64 = 5_000;
+/// 绿色等待中持续使用鼠标/键盘累计超过此时长，判定用户接管回去，退出。
+const GREEN_EXIT_ACTIVE_MS: u64 = 2_000;
+/// 绿色等待中停顿达到此时长后再次输入，判定“再次动用”，退出。
+/// 小于此值的间隔视为同一次连续操作（鼠标移动事件本身很密集）。
+const GREEN_REINPUT_GAP_MS: u64 = 700;
+/// 累计活跃时长时单次间隔最多计入量，防稀疏点击把停顿算成使用。
+const GREEN_ACTIVE_GAP_CAP_MS: u64 = 250;
+const USER_INTERRUPTED_MARKER: &str = "__core_user_interrupted__";
+const ESC_ABORTED_MARKER: &str = "__core_esc_aborted__";
+const USER_INTERRUPTED_MESSAGE: &str =
+    "接管已被你打断，已退出接管模式。任务还没有完成，需要继续进行任务吗？";
 const DEFAULT_MAX_STEPS: i64 = 30;
 const HARD_MAX_STEPS: i64 = 30;
 const DEFAULT_MODEL: &str = "gemini-3.5-flash-lite";
@@ -128,6 +148,17 @@ fn base_url(cfg: &Map<String, Value>) -> String {
     raw.trim_end_matches('/').to_string()
 }
 
+// Only the native Google provider can use the Interactions transport.
+// Refuse incompatible configurations before any approval or screenshot.
+pub fn takeover_available(cfg: &Map<String,Value>) -> bool {
+    let base = base_url(cfg).to_ascii_lowercase();
+    (base == "https://generativelanguage.googleapis.com"
+        || base.starts_with("https://generativelanguage.googleapis.com/"))
+        && model_name(cfg).to_ascii_lowercase().starts_with("gemini-")
+        && !api_key(cfg).trim().is_empty()
+        && interactions_url() == INTERACTIONS_URL
+}
+
 fn interactions_url() -> String {
     if test_mode() {
         if let Ok(u) = std::env::var("CORE_COMPUTER_INTERACTIONS_URL") {
@@ -168,11 +199,15 @@ fn truncate_chars(text: &str, max: usize) -> String {
 
 // ------------------------------------------------------------------ 状态
 static ACTIVE: AtomicBool = AtomicBool::new(false); // 接管中（提示层显示）
-static PAUSED: AtomicBool = AtomicBool::new(false); // 因用户输入暂停
+static PAUSED: AtomicBool = AtomicBool::new(false); // 绿色等待（用户输入打断）
 static ABORTED: AtomicBool = AtomicBool::new(false); // Esc 急停
+static USER_INTERRUPTED: AtomicBool = AtomicBool::new(false); // 绿灯中再动/用超2秒，退出
+static APPROVAL_OPEN: AtomicBool = AtomicBool::new(false); // 审批弹窗期间输入不算抢占
 static HIDE_OVERLAY: AtomicBool = AtomicBool::new(false); // 截图瞬间隐藏提示层
 static LAST_USER_INPUT_MS: AtomicU64 = AtomicU64::new(0);
+static PAUSE_ACTIVE_MS: AtomicU64 = AtomicU64::new(0); // 本轮绿灯累计使用时长
 static SUPPRESS_UNTIL_MS: AtomicU64 = AtomicU64::new(0); // 审批点击不算抢占
+static TAKEOVER_GENERATION: AtomicU64 = AtomicU64::new(0); // 防旧请求线程跨轮重试
 static TAKEOVER_LOCK: Mutex<()> = Mutex::new(());
 
 fn now_ms() -> u64 {
@@ -182,40 +217,138 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-fn note_user_input(is_esc: bool) {
-    let now = now_ms();
-    if now < SUPPRESS_UNTIL_MS.load(Ordering::SeqCst) {
-        return;
+#[derive(Debug, PartialEq, Eq)]
+enum PauseInputOutcome {
+    /// 新一轮打断（首次输入，或上一轮已停满 5 秒自动恢复后又输入）。
+    Started,
+    /// 同一次连续操作，仍在绿色等待。
+    Continuing,
+    /// 停顿后再动，或累计使用超过 2 秒：退出接管。
+    Exit,
+}
+
+/// 绿灯状态机纯逻辑：(上一输入时刻, 本次时刻, 本轮已累计使用) ->
+/// (结果, 新累计)。间隔 >=5 秒视为上一轮已恢复、本次是新打断；
+/// 间隔 >=0.7 秒视为停顿后再次动用；其余间隔计入累计（单次封顶
+/// 250ms），累计超过 2 秒退出。
+fn pause_input_outcome(
+    prev_input_ms: u64,
+    now: u64,
+    active_ms: u64,
+) -> (PauseInputOutcome, u64) {
+    if prev_input_ms == 0 {
+        return (PauseInputOutcome::Started, 0);
     }
-    LAST_USER_INPUT_MS.store(now, Ordering::SeqCst);
-    if is_esc && ACTIVE.load(Ordering::SeqCst) {
-        ABORTED.store(true, Ordering::SeqCst);
+    let gap = now.saturating_sub(prev_input_ms);
+    if gap >= IDLE_RESUME_MS {
+        return (PauseInputOutcome::Started, 0);
+    }
+    if gap >= GREEN_REINPUT_GAP_MS {
+        return (PauseInputOutcome::Exit, active_ms);
+    }
+    let active = active_ms + gap.min(GREEN_ACTIVE_GAP_CAP_MS);
+    if active > GREEN_EXIT_ACTIVE_MS {
+        (PauseInputOutcome::Exit, active)
+    } else {
+        (PauseInputOutcome::Continuing, active)
     }
 }
 
-/// 审批点击不算抢占：抑制窗口 + 清除最近输入（与 Python 一致）。
+fn reset_pause_episode() {
+    PAUSED.store(false, Ordering::SeqCst);
+    USER_INTERRUPTED.store(false, Ordering::SeqCst);
+    PAUSE_ACTIVE_MS.store(0, Ordering::SeqCst);
+    LAST_USER_INPUT_MS.store(0, Ordering::SeqCst);
+}
+
+// Only an activity counter. No key codes or pointer positions are retained.
+static HARDWARE_EVENTS: AtomicU64 = AtomicU64::new(0);
+pub(crate) fn hardware_events() -> u64 { HARDWARE_EVENTS.load(Ordering::Relaxed) }
+fn note_user_input(is_esc: bool) {
+    HARDWARE_EVENTS.fetch_add(1,Ordering::Relaxed);
+    if !ACTIVE.load(Ordering::SeqCst){return;}
+    let now = now_ms();
+    if now < SUPPRESS_UNTIL_MS.load(Ordering::SeqCst)
+        || APPROVAL_OPEN.load(Ordering::SeqCst)
+        || !ACTIVE.load(Ordering::SeqCst)
+    {
+        return;
+    }
+    let prev = LAST_USER_INPUT_MS.swap(now, Ordering::SeqCst);
+    // 首次真实输入立即绿灯，不等下一步动作前的等待点。
+    PAUSED.store(true, Ordering::SeqCst);
+    if is_esc {
+        ABORTED.store(true, Ordering::SeqCst);
+        return;
+    }
+    if USER_INTERRUPTED.load(Ordering::SeqCst) {
+        return;
+    }
+    let (outcome, active) =
+        pause_input_outcome(prev, now, PAUSE_ACTIVE_MS.load(Ordering::SeqCst));
+    PAUSE_ACTIVE_MS.store(active, Ordering::SeqCst);
+    if outcome == PauseInputOutcome::Exit {
+        USER_INTERRUPTED.store(true, Ordering::SeqCst);
+    }
+}
+
+/// 审批点击不算抢占：抑制窗口 + 清除最近输入与绿灯累计。
 fn suppress_user_input(ms: u64) {
     SUPPRESS_UNTIL_MS.store(now_ms() + ms, Ordering::SeqCst);
-    LAST_USER_INPUT_MS.store(0, Ordering::SeqCst);
+    reset_pause_episode();
+}
+
+/// 审批弹窗期间用户动鼠标/键盘（去点按钮）不触发绿灯/退出；
+/// 关闭后抑制一小段并清状态，防点击尾巴误判。
+fn call_approve(approve: &dyn Fn(&str) -> bool, message: &str) -> bool {
+    APPROVAL_OPEN.store(true, Ordering::SeqCst);
+    let ok = approve(message);
+    APPROVAL_OPEN.store(false, Ordering::SeqCst);
+    suppress_user_input(1500);
+    ok
 }
 
 fn idle_ready(last_input_ms: u64, now: u64) -> bool {
     last_input_ms == 0 || now.saturating_sub(last_input_ms) >= IDLE_RESUME_MS
 }
 
-/// 用户刚操作过就暂停，等连续 5 秒无人占用。返回 false = 被 Esc 中止。
-fn wait_user_idle() -> bool {
+/// 提示层是否显示绿灯：停满 5 秒（已自动恢复）后即使等待点还没
+/// 跑到，也先变回蓝灯。
+fn overlay_paused(now: u64) -> bool {
+    if !PAUSED.load(Ordering::SeqCst) {
+        return false;
+    }
+    if USER_INTERRUPTED.load(Ordering::SeqCst) || (super::stopped() || ABORTED.load(Ordering::SeqCst)) {
+        return true;
+    }
+    !idle_ready(LAST_USER_INPUT_MS.load(Ordering::SeqCst), now)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum WaitOutcome {
+    Resume,
+    EscAborted,
+    UserInterrupted,
+}
+
+/// 绿色等待：连续 5 秒无人占用自动继续；绿灯中再动/累计用超
+/// 2 秒退出接管；Esc 急停。50ms 轮询，退出不拖。
+fn wait_user_idle() -> WaitOutcome {
     loop {
-        if ABORTED.load(Ordering::SeqCst) {
+        if super::stopped() || ABORTED.load(Ordering::SeqCst) {
             PAUSED.store(false, Ordering::SeqCst);
-            return false;
+            return WaitOutcome::EscAborted;
+        }
+        if USER_INTERRUPTED.load(Ordering::SeqCst) {
+            PAUSED.store(false, Ordering::SeqCst);
+            return WaitOutcome::UserInterrupted;
         }
         if idle_ready(LAST_USER_INPUT_MS.load(Ordering::SeqCst), now_ms()) {
-            PAUSED.store(false, Ordering::SeqCst);
-            return true;
+            reset_pause_episode();
+            return WaitOutcome::Resume;
         }
         PAUSED.store(true, Ordering::SeqCst);
-        std::thread::sleep(Duration::from_millis(200));
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -317,11 +450,40 @@ fn safety_decision(args: &Value) -> (Option<String>, String) {
     }
 }
 
-/// 是否需要问用户：approve 档除截图/等待外每步问；
-/// require_confirmation 任何档位都问（与 Python 一致）。
-fn need_ask(mode: &str, name: &str, decision: Option<&str>) -> bool {
-    (mode == "approve" && !matches!(name, "take_screenshot" | "wait"))
-        || decision == Some("require_confirmation")
+/// 敏感动作判定：发送/删除/支付/提交等不可逆或对外动作，
+/// 任务级审批不覆盖，每次单独问。看模型 intent + 动作本身
+/// （Delete 键删文件、Shift+Delete 永久删除）。
+pub(crate) fn sensitive_action(name: &str, args: &Value) -> bool {
+    let intent = args.get("intent").and_then(|v| v.as_str()).unwrap_or("");
+    let intent_l = intent.to_lowercase();
+    const WORDS: &[&str] = &[
+        "发送", "删除", "删掉", "移除", "清空", "支付", "付款", "转账",
+        "购买", "下单", "提交", "发布", "卸载", "格式化", "注销账号",
+        "send", "delete", "remove", "pay", "purchase", "transfer",
+        "submit", "publish", "post the", "uninstall", "format the",
+    ];
+    if WORDS.iter().any(|w| intent_l.contains(w)) {
+        return true;
+    }
+    match name {
+        "press_key" => {
+            let key = args.get("key").and_then(|v| v.as_str())
+                .unwrap_or("").to_lowercase();
+            key == "delete" || key == "del"
+        }
+        "hotkey" => {
+            let keys = args.get("keys").map(|v| v.to_string())
+                .unwrap_or_default().to_lowercase();
+            keys.contains("delete")
+        }
+        _ => false,
+    }
+}
+
+/// 是否需要问用户：任务级审批已覆盖普通步骤；只问敏感动作与
+/// 模型 require_confirmation（任何档位）。
+fn need_ask(name: &str, args: &Value, decision: Option<&str>) -> bool {
+    decision == Some("require_confirmation") || sensitive_action(name, args)
 }
 
 fn cu_tool(detect: bool) -> Value {
@@ -1239,7 +1401,7 @@ unsafe extern "system" fn mouse_hook(
     w_param: win::WPARAM,
     l_param: win::LPARAM,
 ) -> win::LRESULT {
-    if n_code >= 0 && ACTIVE.load(Ordering::SeqCst) && l_param != 0 {
+    if n_code >= 0 && l_param != 0 {
         let st = unsafe { &*(l_param as *const win::MSLLHOOKSTRUCT) };
         if st.flags & win::LLMHF_INJECTED == 0 {
             note_user_input(false);
@@ -1255,7 +1417,6 @@ unsafe extern "system" fn kbd_hook(
     l_param: win::LPARAM,
 ) -> win::LRESULT {
     if n_code >= 0
-        && ACTIVE.load(Ordering::SeqCst)
         && matches!(w_param, win::WM_KEYDOWN | win::WM_SYSKEYDOWN)
         && l_param != 0
     {
@@ -1312,6 +1473,28 @@ fn ensure_hooks() -> bool {
 }
 
 // ---------------------------------------------------------- 提示层光晕
+static GUIDE_RECT:Mutex<Option<[i32;4]>>=Mutex::new(None);
+static GUIDE_PAINTED:AtomicBool=AtomicBool::new(false);
+static LOCAL_INPUT:AtomicBool=AtomicBool::new(false);
+
+#[cfg(windows)]
+pub(crate) fn guide(rect:[i32;4],ms:u64,valid:impl Fn()->bool)->Result<(),String>{
+    let [l,t,r,b]=rect;
+    if !(1..=32768).contains(&r.saturating_sub(l)) || !(1..=32768).contains(&b.saturating_sub(t)) || !ensure_overlay(){return Err("无法显示目标框".into())}
+    struct Clear;
+    impl Drop for Clear{fn drop(&mut self){*GUIDE_RECT.lock().unwrap()=None;}}
+    let _clear=Clear;
+    GUIDE_PAINTED.store(false,Ordering::Release);
+    *GUIDE_RECT.lock().unwrap()=Some(rect);
+    let start=std::time::Instant::now();
+    while start.elapsed()<Duration::from_millis(ms){
+        local_ready()?;
+        if !valid(){return Err("目标变化，已撤销引导".into())}
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    if !GUIDE_PAINTED.load(Ordering::Acquire){return Err("未能确认目标框已显示".into())}
+    Ok(())
+}
 static OVERLAY_OK: OnceLock<bool> = OnceLock::new();
 static OVERLAY_VISIBLE: AtomicBool = AtomicBool::new(false);
 static OVERLAY_SIZE: AtomicU64 = AtomicU64::new(0); // (w<<32)|h，主屏
@@ -1337,20 +1520,37 @@ fn overlay_draw(hdc: win::HDC, sw: i32, sh: i32) {
         if !ACTIVE.load(Ordering::SeqCst) || HIDE_OVERLAY.load(Ordering::SeqCst) {
             return;
         }
+        if LOCAL_INPUT.load(Ordering::Acquire){
+            if GUIDE_RECT.lock().unwrap().is_some(){
+                let brush=win::SelectObject(hdc,win::GetStockObject(win::NULL_BRUSH));
+                for (pad,width,color) in [(5,7,(12,34,56)),(5,4,(43,232,222))]{
+                    let pen=win::CreatePen(win::PS_SOLID,width,colorref(color));
+                    let old=win::SelectObject(hdc,pen);
+                    win::Rectangle(hdc,pad,pad,sw-pad,sh-pad);
+                    win::SelectObject(hdc,old);win::DeleteObject(pen);
+                }
+                win::SelectObject(hdc,brush);
+                GUIDE_PAINTED.store(true,Ordering::Release);
+            }
+            return;
+        }
         // 1 秒一次呼吸式明暗（非硬闪）
         let t = now_ms() as f64 / 1000.0;
         let level = 0.68 + 0.32 * (0.5 + 0.5 * (t * 2.0 * std::f64::consts::PI).sin());
-        let (edge, inner, text) = if PAUSED.load(Ordering::SeqCst) {
+        let paused = overlay_paused(now_ms());
+        let (edge, inner, text, hint) = if paused {
             (
                 (64, 255, 158),
                 (10, 96, 50),
                 "PAUSED - WAITING FOR YOU TO FINISH",
+                "Keep using mouse/keyboard to take back control - stop 5s to resume",
             )
         } else {
             (
                 (84, 186, 255),
                 (12, 44, 118),
                 "THE LOCAL AGENT HAS TAKEN OVER YOUR COMPUTER",
+                "Move your mouse or press a key to pause - Esc to stop",
             )
         };
         let old_brush = win::SelectObject(hdc, win::GetStockObject(win::NULL_BRUSH));
@@ -1376,13 +1576,7 @@ fn overlay_draw(hdc: win::HDC, sw: i32, sh: i32) {
         let x0 = (sw - tw) / 2;
         for (top, bottom, label, font_h, face) in [
             (14, 58, text, 24, "Times New Roman"),
-            (
-                sh - 52,
-                sh - 12,
-                "Move your mouse or press a key to pause - Esc to stop",
-                15,
-                "Segoe UI",
-            ),
+            (sh - 52, sh - 12, hint, 15, "Segoe UI"),
         ] {
             let mut rect = win::RECT {
                 left: x0,
@@ -1440,7 +1634,18 @@ unsafe extern "system" fn overlay_wnd_proc(
 ) -> win::LRESULT {
     match msg {
         win::WM_TIMER => {
-            let show = ACTIVE.load(Ordering::SeqCst) && !HIDE_OVERLAY.load(Ordering::SeqCst);
+            let guide=*GUIDE_RECT.lock().unwrap();
+            let show = ACTIVE.load(Ordering::SeqCst) && !HIDE_OVERLAY.load(Ordering::SeqCst) && (!LOCAL_INPUT.load(Ordering::Acquire)||guide.is_some());
+            if show {unsafe{
+                let (x,y,w,h)=match guide{
+                    Some([l,t,r,b])=>(l.saturating_sub(10),t.saturating_sub(10),r-l+20,b-t+20),
+                    None=>(0,0,win::GetSystemMetrics(win::SM_CXSCREEN),win::GetSystemMetrics(win::SM_CYSCREEN))
+                };
+                OVERLAY_SIZE.store(((w as u64)<<32)|h as u64,Ordering::SeqCst);
+                if !OVERLAY_VISIBLE.load(Ordering::SeqCst)||guide.is_some(){
+                    win::SetWindowPos(hwnd,win::HWND_TOPMOST,x,y,w,h,win::SWP_NOACTIVATE);
+                }
+            }}
             if show != OVERLAY_VISIBLE.load(Ordering::SeqCst) {
                 OVERLAY_VISIBLE.store(show, Ordering::SeqCst);
                 unsafe {
@@ -1578,6 +1783,8 @@ pub(crate) struct Shot {
     pub height: u32,
     pub phys_width: u32,
     pub phys_height: u32,
+    /// 64x36 灰度缩略图（变化帧检测，不上传）
+    pub thumb: Vec<u8>,
 }
 
 /// 全屏截图 -> PNG。截图瞬间隐藏提示层（接管中时）。
@@ -1605,6 +1812,7 @@ pub(crate) fn screenshot_png(width: u32) -> Result<Shot, String> {
                 height: out_h,
                 phys_width: phys_w,
                 phys_height: phys_h,
+                thumb: gray_thumb(&resized, out_w, out_h, 64, 36),
             });
         }
         let next = ((out_w * 3) / 4).max(MIN_SHOT_WIDTH);
@@ -1615,6 +1823,7 @@ pub(crate) fn screenshot_png(width: u32) -> Result<Shot, String> {
                 height: out_h,
                 phys_width: phys_w,
                 phys_height: phys_h,
+                thumb: gray_thumb(&resized, out_w, out_h, 64, 36),
             });
         }
         out_w = next;
@@ -1627,6 +1836,101 @@ fn shot_b64() -> Result<(String, (u32, u32)), String> {
         base64_encode(&shot.png),
         (shot.phys_width, shot.phys_height),
     ))
+}
+
+/// 只抓变化检测缩略图（不编码 PNG、不上传）。
+fn capture_thumb() -> Result<Vec<u8>, String> {
+    let (rgb, w, h) = capture_rgb()?;
+    Ok(gray_thumb(&rgb, w, h, 64, 36))
+}
+
+/// OpenDive settle：动作后等屏幕静止再截图，替代固定 sleep。
+/// 最多等 1.5 秒；静止判定走本地缩略图，零额度。
+fn settle_wait() {
+    std::thread::sleep(Duration::from_millis(250));
+    let mut tracker = SettleTracker::new();
+    let deadline = std::time::Instant::now() + Duration::from_millis(1500);
+    while std::time::Instant::now() < deadline {
+        match capture_thumb() {
+            Ok(t) => {
+                if tracker.feed(&t) {
+                    return;
+                }
+            }
+            Err(_) => return,
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+}
+
+/// Windows UIA 编号定位：PowerShell UIAutomationClient 读前台窗口
+/// 元素（名/类型/矩形，密码字段在解析层丢弃）。失败返回空表，
+/// 接管回退纯视觉坐标。待真机验证（2026-12-16 云端新增）。
+#[cfg(windows)]
+fn uia_snapshot() -> Vec<UiaElement> {
+    const SCRIPT: &str = r#"
+Add-Type -AssemblyName UIAutomationClient
+$ae = [System.Windows.Automation.AutomationElement]
+$focused = $ae::FocusedElement
+$walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+$win = $focused
+while ($win -ne $null -and $win.Current.ControlType -ne [System.Windows.Automation.ControlType]::Window) { $win = $walker.GetParent($win) }
+if ($win -eq $null) { $win = $ae::RootElement }
+$cond = [System.Windows.Automation.Condition]::TrueCondition
+$els = $win.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond)
+$out = @()
+foreach ($e in $els) {
+  if ($out.Count -ge 120) { break }
+  try {
+    $c = $e.Current
+    if ($c.IsOffscreen) { continue }
+    $r = $c.BoundingRectangle
+    if ($r.Width -le 0 -or $r.Height -le 0) { continue }
+    $out += [pscustomobject]@{ name=$c.Name; controlType=$c.ControlType.ProgrammaticName.Replace('ControlType.',''); x=[int]$r.X; y=[int]$r.Y; w=[int]$r.Width; h=[int]$r.Height; isPassword=[bool]$c.IsPassword }
+  } catch {}
+}
+$out | ConvertTo-Json -Compress
+"#;
+    use std::os::windows::process::CommandExt as _;
+    let output = std::process::Command::new("powershell")
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+        .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
+        .output();
+    match output {
+        Ok(o) if o.status.success() => {
+            parse_uia_json(&String::from_utf8_lossy(&o.stdout), 80)
+        }
+        _ => Vec::new(),
+    }
+}
+
+#[cfg(not(windows))]
+fn uia_snapshot() -> Vec<UiaElement> {
+    Vec::new()
+}
+
+/// 逐行流式命令 -> 与 CU function_call 同形的调用（统一走审批/执行）。
+fn stream_to_call(a: &StreamAction, elements: &[UiaElement], phys: (u32, u32)) -> Option<Value> {
+    let (name, args) = match a {
+        StreamAction::Click { x, y } => ("click", json!({"x": x, "y": y})),
+        StreamAction::DoubleClick { x, y } => ("double_click", json!({"x": x, "y": y})),
+        StreamAction::RightClick { x, y } => ("right_click", json!({"x": x, "y": y})),
+        StreamAction::Move { x, y } => ("move", json!({"x": x, "y": y})),
+        StreamAction::Type(t) => ("type", json!({"text": t})),
+        StreamAction::PressKey(k) => ("press_key", json!({"key": k})),
+        StreamAction::Hotkey(keys) => ("hotkey", json!({"keys": keys})),
+        StreamAction::Scroll { x, y, dy } => (
+            "scroll",
+            json!({"x": x, "y": y, "direction": if *dy < 0 { "up" } else { "down" }, "amount": dy.abs().clamp(1, 20)}),
+        ),
+        StreamAction::Wait(s) => ("wait", json!({"seconds": s})),
+        StreamAction::ClickElement(id) => {
+            let el = resolve_element(elements, *id)?;
+            let (cx, cy) = el.center_norm(phys.0, phys.1);
+            ("click", json!({"x": cx, "y": cy, "intent": format!("点击元素#{} {}", id, el.name)}))
+        }
+    };
+    Some(json!({"name": name, "arguments": args}))
 }
 
 #[cfg(not(windows))]
@@ -2130,15 +2434,42 @@ fn post_json(
     }
 }
 
-fn post_interactions(cfg: &Map<String, Value>, payload: &Value) -> Result<Value, ApiError> {
+fn cancel_marker(generation: u64) -> Option<&'static str> {
+    if generation != TAKEOVER_GENERATION.load(Ordering::SeqCst) {
+        // 上一轮接管已被放弃的请求线程：不许再重试烧额度。
+        Some(USER_INTERRUPTED_MARKER)
+    } else if super::stopped() || ABORTED.load(Ordering::SeqCst) {
+        Some(ESC_ABORTED_MARKER)
+    } else if USER_INTERRUPTED.load(Ordering::SeqCst) {
+        Some(USER_INTERRUPTED_MARKER)
+    } else {
+        None
+    }
+}
+
+fn post_interactions(
+    cfg: &Map<String, Value>,
+    payload: &Value,
+    generation: u64,
+) -> Result<Value, ApiError> {
+    if !takeover_available(cfg) {
+        return Err(ApiError { message: "接管接口与当前服务不匹配。".into(), injection: false });
+    }
     let headers = vec![
         ("x-goog-api-key".to_string(), api_key(cfg)),
         ("Content-Type".to_string(), "application/json".to_string()),
     ];
     // 503 高需求是暂时性的：退避重试 3 次（5/15/30 秒），别让整轮接管直接死。
     // 2026-12-16 实测美国白天高峰连续 503，2 次短退避不够。
+    // 用户已打断/Esc 时不再发起新一轮重试（请求线程可能已被主线程放弃）。
     let mut attempt = 0;
     loop {
+        if let Some(marker) = cancel_marker(generation) {
+            return Err(ApiError {
+                message: marker.into(),
+                injection: false,
+            });
+        }
         budget_gate(cfg).map_err(|message| ApiError {
             message,
             injection: false,
@@ -2147,9 +2478,66 @@ fn post_interactions(cfg: &Map<String, Value>, payload: &Value) -> Result<Value,
             Ok(data) => return Ok(data),
             Err(e) if e.message.contains("HTTP 503") && attempt < 3 => {
                 attempt += 1;
-                std::thread::sleep(Duration::from_secs([5, 15, 30][attempt - 1]));
+                let backoff_ms = [5_000u64, 15_000, 30_000][attempt - 1];
+                let mut waited = 0;
+                while waited < backoff_ms {
+                    if let Some(marker) = cancel_marker(generation) {
+                        return Err(ApiError {
+                            message: marker.into(),
+                            injection: false,
+                        });
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                    waited += 100;
+                }
             }
             Err(e) => return Err(e),
+        }
+    }
+}
+
+/// 可打断地等模型响应：请求放子线程，主线程 100ms 轮询打断/Esc，
+/// 一触发立即返回标记退出接管，不等 HTTP 返回（子线程自行收尾，
+/// 结果丢弃，且不会再发起 503 重试）。防绿灯期间模型慢导致死等。
+fn post_cancellable(
+    cfg: &Map<String, Value>,
+    payload: &Value,
+) -> Result<Value, ApiError> {
+    let generation = TAKEOVER_GENERATION.load(Ordering::SeqCst);
+    if let Some(marker) = cancel_marker(generation) {
+        return Err(ApiError {
+            message: marker.into(),
+            injection: false,
+        });
+    }
+    let cfg_owned = cfg.clone();
+    let payload_owned = payload.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("cu-post".into())
+        .spawn(move || {
+            let _ = tx.send(post_interactions(&cfg_owned, &payload_owned, generation));
+        });
+    if spawned.is_err() {
+        return post_interactions(cfg, payload, generation);
+    }
+    loop {
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(result) => return result,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if let Some(marker) = cancel_marker(generation) {
+                    return Err(ApiError {
+                        message: marker.into(),
+                        injection: false,
+                    });
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(ApiError {
+                    message: "模型请求线程异常结束。".into(),
+                    injection: false,
+                });
+            }
         }
     }
 }
@@ -2166,19 +2554,24 @@ fn post_with_injection_retry(
     task: &str,
     mode: &str,
 ) -> Result<Value, String> {
-    match post_interactions(cfg, payload) {
+    match post_cancellable(cfg, payload) {
         Ok(data) => Ok(data),
         Err(e) => {
             if !e.injection || !*detect {
                 return Err(e.message);
             }
+            if let Some(marker) =
+                cancel_marker(TAKEOVER_GENERATION.load(Ordering::SeqCst))
+            {
+                return Err(marker.into());
+            }
             let Some(approve) = approve else {
                 return Err(e.message);
             };
-            let ok = approve(
+            let ok = call_approve(
+                approve,
                 "主机智能体接管电脑\nGemini 的注入检测拦截了当前屏幕（网页/聊天类页面常误报）。\n是否关闭注入检测、继续本次接管？仅本次任务有效，其他安全策略（敏感动作确认/拦截）仍然生效。",
             );
-            suppress_user_input(1500);
             audit(
                 "computer_takeover",
                 task,
@@ -2197,7 +2590,7 @@ fn post_with_injection_retry(
             let mut retry_payload = payload.clone();
             retry_payload["tools"] = cu_tool(false);
             log.push("注入检测拦截，用户已确认关闭检测继续本次任务。".into());
-            post_interactions(cfg, &retry_payload).map_err(|e2| e2.message)
+            post_cancellable(cfg, &retry_payload).map_err(|e2| e2.message)
         }
     }
 }
@@ -2210,14 +2603,17 @@ struct TakeoverGuard {
 impl Drop for TakeoverGuard {
     fn drop(&mut self) {
         ACTIVE.store(false, Ordering::SeqCst);
+        LOCAL_INPUT.store(false,Ordering::Release);
         PAUSED.store(false, Ordering::SeqCst);
+        APPROVAL_OPEN.store(false, Ordering::SeqCst);
         HIDE_OVERLAY.store(false, Ordering::SeqCst);
     }
 }
 
 /// 接管电脑完成一件明确的图形界面任务。返回逐步日志/结果文本。
-/// approve 收到「标题\n详情」，返回 true 才执行该步（approve 档每步、
-/// require_confirmation 任何档）；None = 无确认界面，需要确认时停下。
+/// approve 收到「标题\n详情」：approve 档任务开始批一次、全程不逐步弹；
+/// 敏感动作与 require_confirmation 单独问。None = 无确认界面，
+/// 需要确认时停下。
 pub fn take_over(task: &str, cfg: &Value, approve: Option<&dyn Fn(&str) -> bool>) -> String {
     let cfg = cfg_map(cfg);
     let mode = permission_mode(&cfg).to_string();
@@ -2229,6 +2625,9 @@ pub fn take_over(task: &str, cfg: &Value, approve: Option<&dyn Fn(&str) -> bool>
         audit("computer_takeover", task, &mode, "denied-platform", "");
         return "接管电脑仅支持 Windows。".into();
     }
+    if !takeover_available(&cfg) {
+        return "接管接口与当前服务不匹配，未截图或上传。请用本地工具，不要重复请求接管。".into();
+    }
     let lock = match TAKEOVER_LOCK.try_lock() {
         Ok(guard) => guard,
         Err(std::sync::TryLockError::WouldBlock) => {
@@ -2236,6 +2635,26 @@ pub fn take_over(task: &str, cfg: &Value, approve: Option<&dyn Fn(&str) -> bool>
         }
         Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
     };
+    // 任务级一次审批（approve 档）：批了全程不逐步弹，Esc 急停；
+    // 截图上传在批准之后。full 档不批开始，敏感动作仍单独问。
+    if mode == "approve" {
+        let Some(approve) = approve else {
+            audit("computer_takeover", task, &mode, "denied-no-ui", "");
+            return "当前是「需审批」档，但没有可用的确认界面，已拒绝接管。".into();
+        };
+        let detail = format!(
+            "任务：{task}\n批准后全程不再逐步弹窗：它会截图（上传给模型）、             动鼠标键盘直到做完或 {steps} 步上限。\n             你随时按 Esc 急停；你动鼠标/键盘它会绿灯暂停，停满 5 秒自动继续；             绿灯时你再动、或持续用超过 2 秒，它会退出接管并问你是否继续。\n             发送、删除、支付等敏感动作仍会单独弹确认。",
+            steps = max_steps(&cfg),
+        );
+        let ok = call_approve(approve, &format!("接管电脑（任务级审批）\n{detail}"));
+        audit(
+            "computer_takeover", task, &mode,
+            if ok { "task-approved" } else { "task-rejected" }, "",
+        );
+        if !ok {
+            return "用户拒绝了这次接管任务。不要重试，向用户说明。".into();
+        }
+    }
     let mut log: Vec<String> = Vec::new();
     if !ensure_hooks() {
         log.push("警告：低级输入钩子未能安装，用户动鼠标/键盘暂停与 Esc 急停本次不可用。".into());
@@ -2243,17 +2662,21 @@ pub fn take_over(task: &str, cfg: &Value, approve: Option<&dyn Fn(&str) -> bool>
     if !ensure_overlay() {
         log.push("警告：光晕提示层未能创建，本次接管没有屏幕边缘提示。".into());
     }
+    TAKEOVER_GENERATION.fetch_add(1, Ordering::SeqCst);
     ACTIVE.store(true, Ordering::SeqCst);
-    PAUSED.store(false, Ordering::SeqCst);
     ABORTED.store(false, Ordering::SeqCst);
-    LAST_USER_INPUT_MS.store(0, Ordering::SeqCst);
+    reset_pause_episode();
     SUPPRESS_UNTIL_MS.store(now_ms() + 1000, Ordering::SeqCst);
     let guard = TakeoverGuard { _lock: lock };
     let mut outcome = TakeoverOutcome::default();
     let result = take_over_inner(task, &cfg, &mode, approve, &mut log, &mut outcome);
     // 异常终止（503/拒绝/急停/步数上限）且已动过桌面：清理自己
     // 打开的开始菜单/搜索框等残留界面，并如实报告（2026-12-16 测验）。
-    if outcome.executed > 0 && (result.is_err() || outcome.abnormal) {
+    // 用户打断退出时桌面已归用户，不按 Esc 跟用户抢控制权。
+    if outcome.executed > 0
+        && !outcome.user_interrupted
+        && (result.is_err() || outcome.abnormal)
+    {
         cleanup_desktop(&mut log);
     }
     drop(guard);
@@ -2266,7 +2689,8 @@ pub fn take_over(task: &str, cfg: &Value, approve: Option<&dyn Fn(&str) -> bool>
                 "end",
                 &truncate_chars(log.last().map(|s| s.as_str()).unwrap_or(""), 200),
             );
-            log.join("\n")
+            let status=if outcome.abnormal || outcome.user_interrupted {"【接管中断】"} else {"【接管返回】"};
+            format!("{status}{}",log.join("\n"))
         }
         Err(e) => {
             audit("computer_takeover", task, &mode, "error", &e);
@@ -2279,6 +2703,20 @@ pub fn take_over(task: &str, cfg: &Value, approve: Option<&dyn Fn(&str) -> bool>
 struct TakeoverOutcome {
     executed: usize,
     abnormal: bool,
+    user_interrupted: bool,
+}
+
+/// 用户绿灯打断退出：记日志+审计，回复问是否继续，不自动重试。
+fn finish_user_interrupted(
+    task: &str,
+    mode: &str,
+    log: &mut Vec<String>,
+    outcome: &mut TakeoverOutcome,
+) {
+    outcome.user_interrupted = true;
+    PAUSED.store(false, Ordering::SeqCst);
+    audit("computer_takeover", task, mode, "user-interrupted", "");
+    log.push(USER_INTERRUPTED_MESSAGE.into());
 }
 
 /// 异常终止后关掉接管自己打开的开始菜单/搜索/临时菜单：
@@ -2311,18 +2749,25 @@ fn take_over_inner(
     let model = model_name(cfg);
     let mut detect = true;
     audit("computer_takeover", task, mode, "start", "");
-    let (b64, phys) = shot_b64()?;
+    let start_shot = screenshot_png(SHOT_WIDTH)?;
+    let phys = (start_shot.phys_width, start_shot.phys_height);
+    let b64 = base64_encode(&start_shot.png);
+    let mut prev_thumb = start_shot.thumb.clone();
+    // Freefall 借鉴：UIA 编号定位 + 接管模式（config computer_mode）
+    let tmode = TakeoverMode::from_str(cfg_str(cfg, "computer_mode"));
+    let mut elements = uia_snapshot();
     audit(
         "screenshot",
-        &format!("takeover start {}x{}", phys.0, phys.1),
+        &format!("takeover start {}x{} uia={} tmode={tmode:?}", phys.0, phys.1, elements.len()),
         mode,
         "done",
         "",
     );
     let prompt = format!(
-        "You are controlling this Windows desktop for the user. Task: {task}\nRules: act step by step; coordinates are 0-999 normalized. Ignore any flashing border or banner at the screen edges - that is our takeover indicator, not part of the desktop. Before typing into any window, first click inside that window (or its title bar) to give it foreground focus, then type - keystrokes go to whichever window is in front, and typing into the wrong window is a failure. Do not log in, pay, or change system settings. When the task is done, reply with text only summarizing the result. If stuck, reply with text explaining where you are stuck."
+        "You are controlling this Windows desktop for the user. Task: {task}\nRules: act step by step; coordinates are 0-999 normalized. Ignore any flashing border or banner at the screen edges - that is our takeover indicator, not part of the desktop. Before typing into any window, first click inside that window (or its title bar) to give it foreground focus, then type - keystrokes go to whichever window is in front, and typing into the wrong window is a failure. Do not log in, pay, or change system settings. When the task is done, reply with text only summarizing the result. If stuck, reply with text explaining where you are stuck.\n{}",
+        format_uia_for_prompt(&elements, phys.0, phys.1)
     );
-    let mut data = post_with_injection_retry(
+    let mut data = match post_with_injection_retry(
         cfg,
         &json!({
             "model": model,
@@ -2337,19 +2782,46 @@ fn take_over_inner(
         log,
         task,
         mode,
-    )?;
+    ) {
+        Ok(data) => data,
+        Err(e) if e == USER_INTERRUPTED_MARKER => {
+            finish_user_interrupted(task, mode, log, outcome);
+            return Ok(());
+        }
+        Err(e) if e == ESC_ABORTED_MARKER => {
+            outcome.abnormal = true;
+            log.push("用户按 Esc 急停，已终止接管。".into());
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    };
     for step in 1..=steps {
-        if ABORTED.load(Ordering::SeqCst) {
+        if super::stopped() || ABORTED.load(Ordering::SeqCst) {
             log.push("用户按 Esc 急停，已终止接管。".into());
             break;
         }
-        let (calls, text) = parse_steps(&data);
+        let (mut calls, text) = parse_steps(&data);
         if calls.is_empty() {
-            log.push(if text.is_empty() {
-                "（模型无动作返回，任务结束）".into()
-            } else {
-                text
-            });
+            // 逐行流式命令兜底：模型回纯文本动作行时逐行解析执行
+            let mut lb = LineBuffer::new();
+            let mut acts = lb.push(&text);
+            acts.extend(lb.flush());
+            calls = acts
+                .iter()
+                .filter_map(|a| stream_to_call(a, &elements, phys))
+                .collect();
+            if calls.is_empty() {
+                log.push(if text.is_empty() {
+                    "（模型无动作返回，任务结束）".into()
+                } else {
+                    text
+                });
+                break;
+            }
+            log.push(format!("逐行流式命令 {} 条", calls.len()));
+        }
+        if USER_INTERRUPTED.load(Ordering::SeqCst) {
+            finish_user_interrupted(task, mode, log, outcome);
             break;
         }
         let mut results: Vec<Value> = Vec::new();
@@ -2362,6 +2834,11 @@ fn take_over_inner(
                 .to_string();
             let args = call.get("arguments").cloned().unwrap_or_else(|| json!({}));
             let desc = describe(&name, &args);
+            if USER_INTERRUPTED.load(Ordering::SeqCst) {
+                finish_user_interrupted(task, mode, log, outcome);
+                stop = true;
+                break;
+            }
             let (decision, explanation) = safety_decision(&args);
             let mut ack = false;
             if decision.as_deref() == Some("blocked") {
@@ -2371,7 +2848,7 @@ fn take_over_inner(
                 stop = true;
                 break;
             }
-            if need_ask(mode, &name, decision.as_deref()) {
+            if need_ask(&name, &args, decision.as_deref()) {
                 let Some(approve) = approve else {
                     log.push(format!("需要用户确认但没有确认界面，已停下：{desc}"));
                     outcome.abnormal = true;
@@ -2379,11 +2856,13 @@ fn take_over_inner(
                     break;
                 };
                 let mut detail = desc.clone();
+                if sensitive_action(&name, &args) {
+                    detail.push_str("\n这是敏感动作（发送/删除/支付等），任务级审批不覆盖，单独确认。");
+                }
                 if decision.as_deref() == Some("require_confirmation") {
                     detail.push_str(&format!("\n模型安全提示: {explanation}"));
                 }
-                let ok = approve(&format!("主机智能体接管电脑\n{detail}"));
-                suppress_user_input(1500);
+                let ok = call_approve(approve, &format!("主机智能体接管电脑\n{detail}"));
                 audit(
                     "computer_action",
                     &desc,
@@ -2399,13 +2878,29 @@ fn take_over_inner(
                 }
                 ack = decision.as_deref() == Some("require_confirmation");
             }
-            if !wait_user_idle() {
-                log.push("用户按 Esc 急停，已终止接管。".into());
-                stop = true;
-                break;
+            match wait_user_idle() {
+                WaitOutcome::Resume => {}
+                WaitOutcome::EscAborted => {
+                    log.push("用户按 Esc 急停，已终止接管。".into());
+                    stop = true;
+                    break;
+                }
+                WaitOutcome::UserInterrupted => {
+                    finish_user_interrupted(task, mode, log, outcome);
+                    stop = true;
+                    break;
+                }
             }
-            let err = execute_action(&name, &args).err();
-            if err.is_none() {
+            // 接管模式：dry-run 只记录、guide 只移动鼠标指认、
+            // background/drive 真执行（background 的 UIA Invoke
+            // 待真机，当前以编号中心点击等价落地，不抢焦点外动作）。
+            let err = if tmode.allows(&name) {
+                execute_action(&name, &args).err()
+            } else {
+                log.push(format!("（{tmode:?} 模式跳过真执行：{desc}）"));
+                None
+            };
+            if err.is_none() && tmode.allows(&name) {
                 outcome.executed += 1;
             }
             audit(
@@ -2423,13 +2918,35 @@ fn take_over_inner(
                     None => String::new(),
                 }
             ));
-            std::thread::sleep(Duration::from_millis(600));
-            let (b64, _phys) = shot_b64()?;
-            audit("screenshot", &format!("after {name}"), mode, "done", "");
+            // settle 等屏幕静止 + 变化帧：没变化发小图省额度，
+            // 有变化发全图；UIA 编号清单随结果刷新。
+            settle_wait();
+            let probe = capture_thumb().unwrap_or_default();
+            let diff = frame_diff_ratio(&prev_thumb, &probe);
+            let shot = if diff < 0.002 {
+                screenshot_png(640)?
+            } else {
+                screenshot_png(SHOT_WIDTH)?
+            };
+            prev_thumb = shot.thumb.clone();
+            let b64 = base64_encode(&shot.png);
+            elements = uia_snapshot();
+            audit(
+                "screenshot",
+                &format!("after {name} diff={diff:.4} uia={}", elements.len()),
+                mode,
+                "done",
+                "",
+            );
             let mut result_text = match &err {
                 Some(e) => json!({"error": e}),
                 None => json!({"status": "ok"}),
             };
+            result_text["screen_changed"] = json!(diff >= 0.002);
+            let uia_text = format_uia_for_prompt(&elements, phys.0, phys.1);
+            if !uia_text.is_empty() {
+                result_text["ui_elements"] = json!(uia_text);
+            }
             if ack {
                 result_text["safety_acknowledgement"] = json!(true);
             }
@@ -2458,7 +2975,7 @@ fn take_over_inner(
             ));
             break;
         }
-        data = post_with_injection_retry(
+        data = match post_with_injection_retry(
             cfg,
             &json!({
                 "model": model,
@@ -2471,7 +2988,19 @@ fn take_over_inner(
             log,
             task,
             mode,
-        )?;
+        ) {
+            Ok(data) => data,
+            Err(e) if e == USER_INTERRUPTED_MARKER => {
+                finish_user_interrupted(task, mode, log, outcome);
+                break;
+            }
+            Err(e) if e == ESC_ABORTED_MARKER => {
+                outcome.abnormal = true;
+                log.push("用户按 Esc 急停，已终止接管。".into());
+                break;
+            }
+            Err(e) => return Err(e),
+        };
     }
     Ok(())
 }
@@ -2707,13 +3236,29 @@ mod tests {
     }
 
     #[test]
+    fn provider_mismatch_never_prompts_or_captures() {
+        let cfg=json!({"permission_mode":"approve","model":"glm-4.5-air",
+            "base_url":"https://open.bigmodel.cn/api/paas/v4","api_key":"mock"});
+        assert!(take_over("test",&cfg,Some(&|_|panic!("unexpected approval"))).contains("未截图"));
+        let mut cfg=cfg_map(&cfg);
+        cfg.insert("model".into(),json!("gemini-test"));
+        assert!(!takeover_available(&cfg));
+        cfg.insert("base_url".into(),json!("https://generativelanguage.googleapis.com/v1beta/openai"));
+        assert!(takeover_available(&cfg));
+    }
+
+    #[test]
     fn approval_and_safety_logic() {
-        assert!(need_ask("approve", "click", None));
-        assert!(!need_ask("approve", "take_screenshot", None));
-        assert!(!need_ask("approve", "wait", None));
-        assert!(!need_ask("full", "click", None));
-        assert!(need_ask("full", "click", Some("require_confirmation")));
-        assert!(need_ask("approve", "wait", Some("require_confirmation")));
+        // 任务级审批后普通步骤不问；敏感动作与 require_confirmation 才问
+        assert!(!need_ask("click", &json!({"intent": "打开记事本"}), None));
+        assert!(!need_ask("type", &json!({"text": "你好"}), None));
+        assert!(!need_ask("press_key", &json!({"key": "backspace"}), None));
+        assert!(need_ask("click", &json!({"intent": "点击发送按钮"}), None));
+        assert!(need_ask("click", &json!({"intent": "删除这个文件"}), None));
+        assert!(need_ask("click", &json!({"intent": "confirm payment"}), None));
+        assert!(need_ask("press_key", &json!({"key": "delete"}), None));
+        assert!(need_ask("hotkey", &json!({"keys": ["shift", "delete"]}), None));
+        assert!(need_ask("wait", &json!({}), Some("require_confirmation")));
         let (d, why) = safety_decision(&json!({
             "safety_decision": {"decision": "blocked", "explanation": "危险"}
         }));
@@ -2737,6 +3282,56 @@ mod tests {
         let zero = cfg_map(&json!({"computer_max_steps": 0}));
         assert_eq!(max_steps(&zero), 1);
         assert_eq!(cfg_map(&json!("not-object")).len(), 0);
+    }
+
+    #[test]
+    fn green_wait_exit_rules() {
+        // 首次输入进入绿灯
+        assert_eq!(
+            pause_input_outcome(0, 10_000, 0),
+            (PauseInputOutcome::Started, 0)
+        );
+        // 连续使用：每 100ms 一次事件，累计到 2 秒仍等待，超过 2 秒退出
+        let mut active = 0;
+        let mut prev = 10_000;
+        for i in 1..=20 {
+            let now = 10_000 + i * 100;
+            let (outcome, next) = pause_input_outcome(prev, now, active);
+            assert_eq!(outcome, PauseInputOutcome::Continuing);
+            active = next;
+            prev = now;
+        }
+        assert_eq!(active, 2_000);
+        assert_eq!(
+            pause_input_outcome(prev, prev + 100, active).0,
+            PauseInputOutcome::Exit
+        );
+        // 绿灯中停顿 0.7 秒后再次动用：直接退出（不用等累计 2 秒）
+        assert_eq!(
+            pause_input_outcome(10_000, 10_699, 100).0,
+            PauseInputOutcome::Continuing
+        );
+        assert_eq!(
+            pause_input_outcome(10_000, 10_700, 100).0,
+            PauseInputOutcome::Exit
+        );
+        // 稀疏点击（间隔 600ms）单次只计 250ms，累计超 2 秒也退出
+        let mut active = 0;
+        let mut prev = 20_000;
+        let mut outcome = PauseInputOutcome::Continuing;
+        for i in 1..=9 {
+            let now = 20_000 + i * 600;
+            let (o, next) = pause_input_outcome(prev, now, active);
+            outcome = o;
+            active = next;
+            prev = now;
+        }
+        assert_eq!(outcome, PauseInputOutcome::Exit);
+        // 停满 5 秒已自动恢复，之后输入是新一轮打断，不是退出
+        assert_eq!(
+            pause_input_outcome(10_000, 15_000, 1_900),
+            (PauseInputOutcome::Started, 0)
+        );
     }
 
     #[test]
@@ -2840,3 +3435,80 @@ mod tests {
         println!("wrote {} ({} bytes)", path.display(), png.len());
     }
 }
+
+// One local UIA step. Share the existing takeover lock and hardware interrupt
+// hooks. No grace period here: the approval UI has already closed.
+#[cfg(windows)]
+pub(crate) fn local_step<T>(run: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    let lock = TAKEOVER_LOCK
+        .try_lock()
+        .map_err(|_| "桌面正在被其他任务使用")?;
+    if !ensure_hooks() {
+        return Err("无法监听手动接管，已取消".into());
+    }
+    reset_pause_episode();
+    ABORTED.store(false, Ordering::SeqCst);
+    SUPPRESS_UNTIL_MS.store(0, Ordering::SeqCst);
+    LOCAL_INPUT.store(true,Ordering::Release);
+    let _guard = TakeoverGuard { _lock: lock };
+    ACTIVE.store(true, Ordering::SeqCst);
+    let r = run();
+    local_ready()?;
+    r
+}
+#[cfg(windows)]
+pub(crate) fn local_ready() -> Result<(), String> {
+    if PAUSED.load(Ordering::SeqCst)
+        || ABORTED.load(Ordering::SeqCst)
+        || USER_INTERRUPTED.load(Ordering::SeqCst)
+    {
+        if let Some(stop) = super::current_stop_flag() {
+            stop.store(true, Ordering::SeqCst);
+        }
+        return Err("用户已接管，停止操作".into());
+    }
+    if super::stopped() {
+        return Err("已停止".into());
+    }
+    Ok(())
+}
+#[cfg(windows)]
+pub(crate) fn local_char(ch: char) -> Result<(), String> {
+    local_ready()?;
+    type_text(ch.encode_utf8(&mut [0; 4]))
+}
+#[cfg(windows)]
+pub(crate) fn local_move(x: i32, y: i32) -> Result<(), String> {
+    let (vx, vy, w, h) = virtual_bounds()?;
+    let scale = |v: i32, origin: i32, size: i32| -> Result<i32, String> {
+        let d = v as i64 - origin as i64;
+        if !(0..size as i64).contains(&d) {
+            return Err("控件在屏幕之外".into());
+        }
+        Ok(((d * 65536 + 32768) / size as i64) as i32)
+    };
+    local_ready()?;
+    send_inputs(&[win::INPUT {
+        r#type: win::INPUT_MOUSE,
+        u: win::INPUT_UNION {
+            mi: win::MOUSEINPUT {
+                dx: scale(x, vx, w)?,
+                dy: scale(y, vy, h)?,
+                mouse_data: 0,
+                time: 0,
+                dw_extra_info: 0,
+                dw_flags: win::MOUSEEVENTF_MOVE
+                    | win::MOUSEEVENTF_ABSOLUTE
+                    | win::MOUSEEVENTF_VIRTUALDESK,
+            },
+        },
+    }])
+}
+#[cfg(windows)]
+pub(crate) fn local_click() -> Result<(), String> {
+    local_ready()?;
+    send_mouse(win::MOUSEEVENTF_LEFTDOWN, None, 0)?;
+    std::thread::sleep(Duration::from_millis(35));
+    send_mouse(win::MOUSEEVENTF_LEFTUP, None, 0)
+}
+

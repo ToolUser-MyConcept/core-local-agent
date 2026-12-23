@@ -149,6 +149,78 @@ pub fn sensitive_read_reason(path: &str, roots: &Roots) -> Option<String> {
     None
 }
 
+// ---------------------------------------------------------------- 放行名单
+// 两层硬拦截（2026-12-16 用户定）：危险删除/关机/注册表等命令与
+// Core 自身配置目录（.wbagent，含 key/审计）永不放行；其余敏感路径
+// 用户可在设置里填具体路径放行名单，命中后改走审批弹窗（不缓存），
+// 未命中仍硬拒。名单只认具体路径（文件或目录），不认通配。
+
+/// 永不放行路径：Core 配置/日志目录（key、审计、预算都在里面）。
+pub fn never_allow_reason(path: &str, roots: &Roots) -> Option<String> {
+    let n = norm_with_home(path, roots);
+    if n.contains("/.wbagent/") || n.ends_with("/.wbagent")
+        || under(&n, &norm(&roots.agent_dir.to_string_lossy()))
+    {
+        return Some("Core 配置/日志目录（含密钥与审计日志）".into());
+    }
+    None
+}
+
+/// 名单条目归一化（剔除永不放行条目，防手改 config 绕过）。
+pub fn allowlist_entries(list: &[String], roots: &Roots) -> Vec<String> {
+    list.iter()
+        .filter(|e| never_allow_reason(e, roots).is_none())
+        .map(|e| norm_with_home(e, roots))
+        .filter(|e| !e.is_empty())
+        .collect()
+}
+
+/// 路径是否命中放行名单（等于条目或在其目录下）。
+pub fn allowlist_hit_path(path: &str, list: &[String], roots: &Roots) -> bool {
+    let n = norm_with_home(path, roots);
+    !n.is_empty()
+        && never_allow_reason(path, roots).is_none()
+        && allowlist_entries(list, roots).iter().any(|e| under(&n, e))
+}
+
+/// 文本（命令/MCP 参数）是否引用了名单路径。
+pub fn text_hits_allowlist(text: &str, list: &[String], roots: &Roots) -> bool {
+    let c = cmd_norm(text, roots).replace("\\\\", "/");
+    allowlist_entries(list, roots).iter().any(|e| c.contains(e.as_str()))
+}
+
+/// 把名单路径从文本里剔除后返回（判断受保护触碰是否只来自名单路径）。
+pub fn strip_allowlist_from_text(text: &str, list: &[String], roots: &Roots) -> String {
+    let mut c = cmd_norm(text, roots).replace("\\\\", "/");
+    for e in allowlist_entries(list, roots) {
+        c = c.replace(&e, " ");
+    }
+    c
+}
+
+/// 设置页新增条目校验：具体绝对路径，拒绝通配/盘根/永不放行区。
+pub fn validate_allowlist_entry(path: &str, roots: &Roots) -> Result<String, String> {
+    let p = path.trim().trim_matches('"').trim_matches('\'').trim().to_string();
+    if p.is_empty() || p.chars().count() > 500 {
+        return Err("路径为空或过长".into());
+    }
+    if p.contains('*') || p.contains('?') || p.contains('\n') || p.contains('\0') {
+        return Err("只填具体路径，不支持通配符".into());
+    }
+    let n = norm_with_home(&p, roots);
+    let drive_abs = n.len() > 2
+        && n.as_bytes()[1] == b':'
+        && n.as_bytes()[2] == b'/'
+        && n[3..].contains(|c: char| !c.is_whitespace());
+    if !drive_abs {
+        return Err("请填完整绝对路径，如 C:\\Users\\你\\.codex\\config.toml".into());
+    }
+    if let Some(why) = never_allow_reason(&p, roots) {
+        return Err(format!("{why}永不放行，不能加入名单"));
+    }
+    Ok(p)
+}
+
 fn hard_deny_res() -> &'static Vec<(Regex, &'static str)> {
     static RES: OnceLock<Vec<(Regex, &'static str)>> = OnceLock::new();
     RES.get_or_init(|| {

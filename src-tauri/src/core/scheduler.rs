@@ -62,7 +62,7 @@ impl Scheduler {
             inner.queued += 1;
             loop {
                 let now = Instant::now();
-                if now >= deadline {
+                if super::stopped() || now >= deadline {
                     inner.queued -= 1;
                     inner.rejected += 1;
                     return None;

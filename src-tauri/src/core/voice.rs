@@ -208,7 +208,7 @@ static EDGE_CLOCK_SKEW_SECS: AtomicI64 = AtomicI64::new(0);
 #[derive(Clone)]
 pub struct VoiceCallbacks {
     /// 一句话转写完成
-    pub on_utterance: Arc<dyn Fn(String) + Send + Sync>,
+    pub on_utterance: Arc<dyn Fn(String, Option<Instant>) + Send + Sync>,
     pub on_state: Arc<dyn Fn(&str) + Send + Sync>,
     /// 0~1 电平（聆听=麦克风，播放=合成音量）
     pub on_level: Arc<dyn Fn(f32) + Send + Sync>,
@@ -218,7 +218,7 @@ pub struct VoiceCallbacks {
 impl Default for VoiceCallbacks {
     fn default() -> Self {
         VoiceCallbacks {
-            on_utterance: Arc::new(|_| {}),
+            on_utterance: Arc::new(|_,_| {}),
             on_state: Arc::new(|_| {}),
             on_level: Arc::new(|_| {}),
             on_error: Arc::new(|_| {}),
@@ -548,7 +548,8 @@ pub fn mic_score(name: &str) -> Option<i32> {
 }
 
 /// 打断检测状态机：播放中且已武装时，VAD 判人声且电平明显
-/// 高于回声基线持续 12 帧（约 0.4 秒）才打断；低于门限的帧
+/// 高于回声基线持续 6 帧（约 0.2 秒）即打断（2026-12-17 用户
+/// 实证旧门限太钝：说话打不断、指令被晾一分钟）；低于门限的帧
 /// 更新回声基线滑动估计。
 /// 2026-12-16 实测根因：旧门限 0.0006 是 Python 弱麦时代的，
 /// WASAPI 下自家播报回声 rms 约 0.003~0.005 就超门限，垫话
@@ -567,9 +568,9 @@ impl BargeDetector {
         if !(speaking && armed) {
             return false;
         }
-        if detected && frame_rms > 0.02f32.max(self.echo_rms * 5.0) {
+        if detected && frame_rms > 0.012f32.max(self.echo_rms * 3.5) {
             self.speech_run += 1;
-            if self.speech_run >= 12 {
+            if self.speech_run >= 6 {
                 self.speech_run = 0;
                 return true;
             }
@@ -606,14 +607,265 @@ pub fn strip_sensevoice_tags(text: &str) -> String {
     out.trim().to_string()
 }
 
-/// 防自听：转写若是刚播报内容的一段，丢弃（与 Python 版同判据）。
+/// 转写归一键：去标点/空白、英文小写。回声/碎片/黑名单判定共用，
+/// 免得「好。」「好」「 好 」被当成三句话。
+pub fn normalize_transcript_key(text: &str) -> String {
+    text.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+/// 无意义碎片表（2026-12-17 实证日志：自家播报被麦收回，转写出
+/// 「啊/嗯/谁是你/是/谢谢/好/这个/这是你/。/不」，每条开新一轮）。
+const FRAGMENT_ONLY: &[&str] = &[
+    "啊", "嗯", "哦", "额", "呃", "唉", "是", "不", "这个", "那个",
+    "就是", "然后", "谢谢", "谁是你", "这是你", "谁是", "这是",
+];
+
+/// 短句白名单：≤3 字但本身是完整指令/问句/答复，碎片门槛放行。
+const SHORT_MEANINGFUL: &[&str] = &[
+    "停", "停下", "停止", "暂停", "继续", "取消", "闭嘴", "别说了",
+    "对", "对的", "不对", "不是", "是的", "可以", "不行", "没有",
+    "要", "不要", "换一首", "下一首", "上一首", "几点", "几号",
+    "星期几", "天气呢", "为什么", "怎么了", "怎么办",
+];
+
+/// 停播类短指令：播放期唯一可绕过打断确认的转写（用户控制优先）。
+const STOP_COMMANDS: &[&str] = &[
+    "停", "停下", "停止", "暂停", "取消", "闭嘴", "别说了", "不要说了", "等一下", "停止任务", "取消任务", "先停一下",
+];
+
+pub fn is_stop_command(text: &str) -> bool {
+    STOP_COMMANDS.contains(&normalize_transcript_key(text).as_str())
+}
+
+/// 播放期派发闸（2026-12-17 11:33 实证）：播报时麦克风收回自家
+/// 声音，ASR 转成「两个人都行。」「没有。」这类与原文对不上的
+/// 碎片，文本回声比对滤不掉、又绕过打断检测直接派发，把正在
+/// 说的介绍打断成新一轮。真人插话电平（rms~0.08）比回声
+/// （~0.002）高一个量级，打断检测必触发；所以播放期捕获的段
+/// 没有打断确认就不派发，停播指令除外。
+pub fn playback_dispatch_allowed(
+    captured_during_playback: bool,
+    barge_confirmed: bool,
+    text: &str,
+) -> bool {
+    !captured_during_playback || barge_confirmed || is_stop_command(text)
+}
+
+/// 是不是垫话/应答本身或其片段（自听黑名单）：垫话只有 2–3 字，
+/// 旧 is_self_echo 的 ≥4 字门槛永远滤不掉，垫话被收回当新话、
+/// 新轮又播垫话，循环几分钟（2026-12-17 实证）。整句等于或
+/// 是某句垫话/应答的 ≥2 字片段即判黑名单，不依赖 last_spoken。
+pub fn is_filler_blacklisted(text: &str) -> bool {
+    let key = normalize_transcript_key(text);
+    if key.is_empty() {
+        return true;
+    }
+    ACKS.iter().chain(FILLERS.iter()).any(|f| {
+        let fk = normalize_transcript_key(f);
+        fk == key || (key.chars().count() >= 2 && fk.contains(&key))
+    })
+}
+
+/// 碎片/黑名单判定（脑子入口第二道闸用）：空、纯标点、垫话
+/// 黑名单、无意义碎片一律不派发、不开新话轮、不停播旧轮。
+pub fn is_fragment_or_blacklisted(text: &str) -> bool {
+    let key = normalize_transcript_key(text);
+    key.is_empty()
+        || FRAGMENT_ONLY.contains(&key.as_str())
+        || is_filler_blacklisted(text)
+}
+
+/// 转写是否值得派发。recently_spoke = Core 正在播报或刚播完
+/// （回声窗口）：窗口内 ≤3 字的非白名单短句按回声碎片丢弃；
+/// 窗口外用户主动说的短句照常派发，不误伤「微信」这类答复。
+pub fn is_meaningful_utterance(text: &str, recently_spoke: bool) -> bool {
+    let key = normalize_transcript_key(text);
+    if key.is_empty() || is_fragment_or_blacklisted(text) {
+        return false;
+    }
+    if SHORT_MEANINGFUL.contains(&key.as_str()) {
+        // 回声窗口内只有停播类放行：「没有/对/可以」这类短答复
+        // 极易是自家播报的尾音碎片（11:33「没有。」自打断实证），
+        // 窗口外照常放行，不误伤真人短答复。
+        return !recently_spoke || is_stop_command(text);
+    }
+    let n = key.chars().count();
+    if n <= 1 {
+        return false;
+    }
+    if recently_spoke && n <= 3 {
+        return false;
+    }
+    true
+}
+
+/// 防自听：转写若是刚播报内容的一段，丢弃。垫话黑名单先行
+/// （2–3 字也滤）；其余 ≥2 字且出现在刚播报内容里即判回声
+/// （旧版 ≥4 字，短回声全漏，是自听循环的主洞）。
 pub fn is_self_echo(text: &str, last_spoken: &str) -> bool {
-    let t = text.trim_matches(|c| "。！？!?，, ".contains(c));
-    !text.is_empty()
-        && !last_spoken.is_empty()
-        && text.chars().count() >= 4
-        && !t.is_empty()
-        && last_spoken.contains(t)
+    let key = normalize_transcript_key(text);
+    if key.is_empty() || is_filler_blacklisted(text) {
+        return true;
+    }
+    if last_spoken.is_empty() || key.chars().count() < 2 {
+        return false;
+    }
+    normalize_transcript_key(last_spoken).contains(&key)
+}
+
+// Classify the start of the segment, not the end of decoding: an echo
+// can finish decoding long after the loudspeaker has gone quiet.
+#[derive(Clone, Copy, Default)]
+struct ReplyOrigin {
+    began:Option<Instant>,
+    during_playback: bool,
+    confirmed: bool,
+    quiet_start: bool,
+}
+
+impl ReplyOrigin {
+    fn begin(&mut self, speaking: bool, since_playback: Option<Duration>) {
+        self.began.get_or_insert_with(Instant::now);
+        self.during_playback |= speaking;
+        self.quiet_start = !self.during_playback
+            && since_playback.is_none_or(|gap| gap >= Duration::from_millis(600));
+    }
+
+    fn accepts(self, raw: &str, text: &str, last: &str, recent: bool) -> bool {
+        let key = normalize_transcript_key(text);
+        // Never treat the tail of our own “等一下，我想想” filler as a user stop.
+        if is_stop_command(text) {
+            if self.confirmed || self.quiet_start { return true; }
+            return !recent || !normalize_transcript_key(last).contains(&key);
+        }
+        if task_check(&key) && !self.during_playback && !is_self_echo(text,last) {
+            return true;
+        }
+        if self.during_playback && !self.confirmed { return false; }
+        if (self.confirmed || self.quiet_start) && conversational_reply(&key) {
+            return true;
+        }
+        if recent && (is_self_echo(raw, last) || is_self_echo(text, last)) {
+            return false;
+        }
+        is_meaningful_utterance(text, recent && !self.quiet_start && !self.confirmed)
+    }
+}
+
+pub fn permission_reply(key:&str)->Option<bool> {
+    match key {
+        "允许这次"|"只允许这次"|"同意这次"|"这次允许"|"批准这次"=>Some(true),
+        "拒绝这次"|"这次拒绝"|"这次不允许"|"不允许这次"|"不同意这次"=>Some(false),
+        _=>None,
+    }
+}
+
+pub fn task_check(key: &str) -> bool {
+    matches!(key, "打开了吗" | "打开了没" | "打开没有" | "开了吗" | "好了没" | "好了吗"
+        | "弄好了吗" | "做到哪一步了" | "到哪一步了" | "做到哪了" | "进度怎么样"
+        | "怎么样了" | "还在吗" | "在吗" | "你好" | "喂")
+}
+
+pub fn conversational_reply(key: &str) -> bool {
+    task_check(key) || matches!(key, "好" | "好的" | "继续" | "对" | "对的" | "不对" | "可以" | "不行"
+        | "不是" | "不要" | "是的" | "换一个" | "微信" | "记事本" | "浏览器" | "画布")
+}
+
+/// 专名热词纠正（2026-12-17 实证：DeepSeek Harness 被转写成
+/// deept hunts / deept honor / deep sick harness，模型往音乐
+/// 软件猜）。SenseVoice 离线模型无热词注入接口，改转写后
+/// 近音表纠正 + 语音提示词专名表双保险；长词优先替换，
+/// 英文不分大小写，中文近音只收无歧义的。
+pub fn apply_hotwords(text: &str) -> String {
+    const ASCII_VARIANTS: &[(&str, &str)] = &[
+        ("deept hunts", "DeepSeek Harness"),
+        ("deept honor", "DeepSeek Harness"),
+        ("deept harness", "DeepSeek Harness"),
+        ("deep sick harness", "DeepSeek Harness"),
+        ("deep seek harness", "DeepSeek Harness"),
+        ("deepseek harness", "DeepSeek Harness"),
+        ("deep sick", "DeepSeek"),
+        ("deep seek", "DeepSeek"),
+        ("deepseek", "DeepSeek"),
+        ("work buddy", "WorkBuddy"),
+        ("workbuddy", "WorkBuddy"),
+        ("code x", "Codex"),
+        ("codex", "Codex"),
+        ("git hub", "GitHub"),
+        ("github", "GitHub"),
+        ("chat gpt", "ChatGPT"),
+        ("chatgpt", "ChatGPT"),
+        ("open ai", "OpenAI"),
+        ("openai", "OpenAI"),
+        ("claude", "Claude"),
+        ("gemini", "Gemini"),
+        ("kimi", "Kimi"),
+        ("agnes", "Agnes"),
+        ("comfy ui", "ComfyUI"),
+        ("comfyui", "ComfyUI"),
+        ("toon flow", "ToonFlow"),
+        ("toonflow", "ToonFlow"),
+        ("minimax", "MiniMax"),
+        ("seedance", "Seedance"),
+        ("cogvideox", "CogVideoX"),
+        ("spotify", "Spotify"),
+        ("qq 音乐", "QQ音乐"),
+        ("qq音乐", "QQ音乐"),
+    ];
+    const ZH_VARIANTS: &[(&str, &str)] = &[
+        ("哈尼斯", "Harness"),
+        ("哈内斯", "Harness"),
+        ("沃克巴迪", "WorkBuddy"),
+        ("给特哈布", "GitHub"),
+    ];
+    let mut out = text.to_string();
+    // Restrict homophone correction to questions about currently open software.
+    if ["我现在开展", "我目前开展", "我当前开展"].iter().any(|k| text.contains(k)) && !["开发","研究","测试","项目"].iter().any(|k|text.contains(k)) {
+        for noun in ["什么软件","哪些软件","哪些应用","什么应用","哪些程序","哪些窗口"] {
+            out = out.replace(&format!("开展{noun}"), &format!("开着{noun}"));
+        }
+    }
+    // Resolve ambiguous product names only in app-launch requests.
+    if ["打开","启动","运行","切换到"].iter().any(|verb|text.contains(verb)) {
+        out = replace_ascii_ci(&out, "chagpt", "ChatGPT");
+        out = replace_ascii_ci(&out, "tuneflow", "ToonFlow");
+    }
+    for (from, to) in ASCII_VARIANTS {
+        out = replace_ascii_ci(&out, from, to);
+    }
+    for (from, to) in ZH_VARIANTS {
+        out = out.replace(from, to);
+    }
+    out
+}
+
+/// ASCII 不分大小写替换（from 只含 ASCII/空格时安全按字节扫，
+/// 命中处必在字符边界上：ASCII 字节不会出现在多字节字符内部）。
+fn replace_ascii_ci(text: &str, from: &str, to: &str) -> String {
+    let hay = text.as_bytes();
+    let needle = from.as_bytes();
+    if needle.is_empty() || hay.len() < needle.len() {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < hay.len() {
+        if i + needle.len() <= hay.len()
+            && hay[i..i + needle.len()].eq_ignore_ascii_case(needle)
+        {
+            out.push_str(to);
+            i += needle.len();
+        } else {
+            // 按原字符推进，避免切碎多字节字符
+            let ch_len = text[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+            out.push_str(&text[i..i + ch_len]);
+            i += ch_len;
+        }
+    }
+    out
 }
 
 /// 转写前电平归一：峰值在 (0, 0.5) 时抬到 0.7。
@@ -1130,6 +1382,9 @@ struct Shared {
     generation: AtomicU64,
     device_name: Mutex<String>,
     last_spoken: Mutex<String>,
+    /// 最近一句播报入队时刻：回声窗口判定（播报中/刚播完 10 秒内
+    /// 短碎片按回声丢弃，窗口外短答复照常派发）。
+    last_spoken_at: Mutex<Option<Instant>>,
     play_buf: Mutex<VecDeque<f32>>,
     speak_lock: Mutex<()>,
     selection: Mutex<TtsSelection>,
@@ -1138,6 +1393,7 @@ struct Shared {
     /// 播报流代次：新流/stop_speaking 递增，旧生产者据此作废，
     /// 防打断后旧句合成完又串进新一轮。
     speak_gen: AtomicU64,
+    playback_task: Mutex<Option<Arc<AtomicBool>>>,
     #[cfg(windows)]
     models: Mutex<Option<Arc<win::Models>>>,
 }
@@ -1161,18 +1417,27 @@ impl VoiceEngine {
                 generation: AtomicU64::new(0),
                 device_name: Mutex::new(String::new()),
                 last_spoken: Mutex::new(String::new()),
+                last_spoken_at: Mutex::new(None),
                 play_buf: Mutex::new(VecDeque::new()),
                 speak_lock: Mutex::new(()),
                 selection: Mutex::new(TtsSelection::default()),
                 selection_set: AtomicBool::new(false),
                 prewarming: AtomicBool::new(false),
                 speak_gen: AtomicU64::new(0),
+                playback_task: Mutex::new(None),
                 #[cfg(windows)]
                 models: Mutex::new(None),
             }),
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn simulate_listener(&self) {
+        self.shared.active.store(true, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn simulate_listening(&self,active:bool){self.shared.active.store(active,Ordering::SeqCst);}
     pub fn is_active(&self) -> bool {
         self.shared.active.load(Ordering::SeqCst)
     }
@@ -1241,8 +1506,8 @@ impl VoiceEngine {
                                 } else {
                                     sel.clone()
                                 };
-                                let mut models = shared.models.lock().unwrap().clone();
-                                match win::synth_sentence(shared, &mut models, text, &use_sel, false) {
+                                let mut models = shared.models.try_lock().ok().and_then(|m| m.clone());
+                                match win::synth_sentence(shared, &mut models, text, &use_sel, false, &mut None) {
                                     Ok(_) => {
                                         if use_sel.engine == "edge"
                                             && tts_cache_load_in(&tts_cache_dir(), "edge", sel, text)
@@ -1292,7 +1557,7 @@ impl VoiceEngine {
         }
     }
 
-    /// 预加载模型（后台线程，失败经 on_error）。非 Windows 无操作。
+    /// 后台预加载识别和断句模型，失败时首次开麦重试。
     pub fn preload(&self) {
         #[cfg(windows)]
         {
@@ -1300,8 +1565,10 @@ impl VoiceEngine {
             std::thread::Builder::new()
                 .name("voice-preload".into())
                 .spawn(move || {
-                    if let Err(e) = win::load_models(&shared) {
-                        (shared.callbacks.on_error)(format!("语音模型加载失败：{e}"));
+                    let t = Instant::now();
+                    match win::load_models(&shared) {
+                        Ok(_) => vlog(&format!("timing asr_preload ms={}", t.elapsed().as_millis())),
+                        Err(e) => vlog(&format!("asr preload failed; retry on activation: {e}")),
                     }
                 })
                 .ok();
@@ -1328,11 +1595,12 @@ impl VoiceEngine {
             self.shared.stop_listen.store(false, Ordering::SeqCst);
             self.shared.active.store(true, Ordering::SeqCst);
             let generation = self.shared.generation.fetch_add(1, Ordering::SeqCst) + 1;
+            let started = Instant::now();
             self.prewarm_fillers();
             let shared = self.shared.clone();
             std::thread::Builder::new()
                 .name("voice-mode".into())
-                .spawn(move || win::listen_loop(shared, generation))
+                .spawn(move || win::listen_loop(shared, generation, started))
                 .map_err(|e| {
                     self.shared.active.store(false, Ordering::SeqCst);
                     format!("语音线程启动失败：{e}")
@@ -1422,7 +1690,7 @@ mod win {
     pub struct Models {
         recognizer: Mutex<sherpa_onnx::OfflineRecognizer>,
         vad: Mutex<sherpa_onnx::VoiceActivityDetector>,
-        tts: Mutex<sherpa_onnx::OfflineTts>,
+        tts: Mutex<Option<sherpa_onnx::OfflineTts>>,
     }
 
     pub fn load_models(shared: &Arc<Shared>) -> Result<Arc<Models>, String> {
@@ -1459,6 +1727,16 @@ mod win {
         let vad = sherpa_onnx::VoiceActivityDetector::create(&vad_cfg, 120.0)
             .ok_or("Silero VAD 创建失败")?;
 
+        let models = Arc::new(Models {
+            recognizer: Mutex::new(recognizer),
+            vad: Mutex::new(vad),
+            tts: Mutex::new(None),
+        });
+        *guard = Some(models.clone());
+        Ok(models)
+    }
+
+    fn offline_tts(dir: &Path) -> Result<sherpa_onnx::OfflineTts,String> {
         let mdir = dir.join("matcha");
         let tts_cfg = sherpa_onnx::OfflineTtsConfig {
             model: sherpa_onnx::OfflineTtsModelConfig {
@@ -1486,16 +1764,55 @@ mod win {
         };
         let tts = sherpa_onnx::OfflineTts::create(&tts_cfg).ok_or("Matcha TTS 创建失败")?;
 
-        let models = Arc::new(Models {
-            recognizer: Mutex::new(recognizer),
-            vad: Mutex::new(vad),
-            tts: Mutex::new(tts),
-        });
-        *guard = Some(models.clone());
-        Ok(models)
+        Ok(tts)
     }
 
-    fn transcribe(models: &Models, samples: &[f32], last_spoken: &str) -> String {
+    /// 回声窗口：正在播报，或最近一句播报在 10 秒内。
+    fn recently_spoke(shared: &Arc<Shared>) -> bool {
+        if shared.speaking.load(Ordering::SeqCst) {
+            return true;
+        }
+        shared
+            .last_spoken_at
+            .lock()
+            .unwrap()
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(10))
+    }
+
+    #[test]
+    #[ignore="requires local synthetic WAV fixtures"]
+    fn replay_r11() {
+        let engine=VoiceEngine::new(PathBuf::from(std::env::var("WBAGENT_VOICE_MODELS").unwrap()), VoiceCallbacks {
+            on_utterance:Arc::new(|_,_|{}), on_state:Arc::new(|_|{}), on_level:Arc::new(|_|{}), on_error:Arc::new(|_|{})
+        });
+        let m=load_models(&engine.shared).unwrap();
+        let dir=PathBuf::from(std::env::var("CORE_QA_AUDIO").unwrap());let mut lines=vec![]; for i in 0..40 {
+            let Ok(b)=std::fs::read(dir.join(format!("{i}.wav"))) else {break};
+            let audio=resample_linear(&parse_wav_pcm16(&b).unwrap(),OUT_RATE,SAMPLE_RATE);
+            let mut clip=vec![0f32;4096]; clip.extend_from_slice(&audio); clip.extend(vec![0f32;24000]);
+            let t=Instant::now();
+            let vad=m.vad.lock().unwrap();
+            for f in clip.chunks_exact(FRAME) {vad.accept_waveform(f);}
+            let mut out=Vec::new();
+            while !vad.is_empty() {
+                let seg=vad.front().unwrap().samples().to_vec();
+                vad.pop();
+                if seg.len()>=4800 {out.push(transcribe(&m,&seg,"",false,ReplyOrigin{quiet_start:true,..Default::default()}));}
+            }
+            let line=out.join("");lines.push(line.clone());
+            println!("QA {i} {} {} {:?}",t.elapsed().as_millis(),ReplyOrigin{quiet_start:true,..Default::default()}.accepts(&line,&line,"请继续，微信还是浏览器",true),line);
+        }
+        assert!(!lines.is_empty());
+        std::fs::write(dir.join("recognized.json"),serde_json::to_vec(&lines).unwrap()).unwrap();
+    }
+
+    fn transcribe(
+        models: &Models,
+        samples: &[f32],
+        last_spoken: &str,
+        recently_spoke: bool,
+        origin: ReplyOrigin,
+    ) -> String {
         let normalized = normalize_for_asr(samples);
         let text = {
             let recognizer = models.recognizer.lock().unwrap();
@@ -1507,8 +1824,16 @@ mod win {
                 .map(|r| r.text)
                 .unwrap_or_default()
         };
-        let text = strip_sensevoice_tags(text.trim());
-        if is_self_echo(&text, last_spoken) {
+        let raw = strip_sensevoice_tags(text.trim());
+        let text = apply_hotwords(&raw);
+        // 自听/碎片闸：垫话黑名单、回声片段、回声窗口内短碎片
+        // 一律不派发——这是自听循环的断点（2026-12-17 实证）。
+        if !origin.accepts(&raw, &text, last_spoken, recently_spoke) {
+            if !raw.is_empty() {
+                vlog(&format!(
+                    "transcript dropped echo/fragment {raw:?} recently_spoke={recently_spoke}"
+                ));
+            }
             String::new()
         } else {
             text
@@ -1601,43 +1926,69 @@ mod win {
         })
     }
 
+    #[derive(Default)]
+    struct MicStats {
+        blocks: AtomicU64,
+        first_us: AtomicU64,
+        startup_xruns: AtomicU64,
+        runtime_xruns: AtomicU64,
+        dropped: AtomicU64,
+    }
+    impl MicStats {
+        fn snapshot(&self) -> String {
+            let read = |v: &AtomicU64| v.load(Ordering::Relaxed);
+            format!("first_us={} blocks={} startup_xruns={} runtime_xruns={} queue_drops={}",
+                read(&self.first_us),read(&self.blocks),read(&self.startup_xruns),
+                read(&self.runtime_xruns),read(&self.dropped))
+        }
+    }
+
     fn build_input<T>(
         pick: &MicPick,
         tx: mpsc::SyncSender<Vec<f32>>,
+        free: mpsc::Receiver<Vec<f32>>,
+        stats: Arc<MicStats>,
+        started: Instant,
     ) -> Result<cpal::Stream, String>
     where
         T: cpal::SizedSample + ToF32,
     {
-        let channels = pick.config.channels.max(1) as usize;
+        let errors = stats.clone();
         pick.device
             .build_input_stream::<T, _, _>(
                 pick.config,
                 move |data: &[T], _: &cpal::InputCallbackInfo| {
-                    let interleaved: Vec<f32> = data.iter().map(|s| s.to_f32()).collect();
-                    let mono = strongest_channel(&interleaved, channels);
-                    // 队列满就丢（Python 版 queue.Full 同样丢帧）
-                    let _ = tx.try_send(mono);
+                    if stats.blocks.fetch_add(1, Ordering::Relaxed) == 0 {
+                        stats.first_us.store(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+                    }
+                    // Do not score channels, resample or write files on the WASAPI callback.
+                    let Ok(mut buf) = free.try_recv() else {
+                        stats.dropped.fetch_add(1, Ordering::Relaxed);
+                        return;
+                    };
+                    buf.clear();
+                    buf.extend(data.iter().map(|s| s.to_f32()));
+                    if tx.try_send(buf).is_err() { stats.dropped.fetch_add(1, Ordering::Relaxed); }
                 },
-                |err| vlog(&format!("mic stream error {err}")),
+                move |err| {
+                    if err.kind() == cpal::ErrorKind::Xrun {
+                        let counter = if errors.blocks.load(Ordering::Relaxed)==0 {
+                            &errors.startup_xruns
+                        } else { &errors.runtime_xruns };
+                        counter.fetch_add(1,Ordering::Relaxed);
+                    } else { vlog(&format!("mic stream error {err}")); }
+                },
                 None,
             )
             .map_err(|e| e.to_string())
     }
 
-    pub fn listen_loop(shared: Arc<Shared>, generation: u64) {
+    pub fn listen_loop(shared: Arc<Shared>, generation: u64, started: Instant) {
         let alive = |shared: &Arc<Shared>| {
             !shared.stop_listen.load(Ordering::SeqCst)
                 && shared.generation.load(Ordering::SeqCst) == generation
         };
-        let models = match load_models(&shared) {
-            Ok(m) => m,
-            Err(e) => {
-                shared.active.store(false, Ordering::SeqCst);
-                (shared.callbacks.on_error)(format!("语音模型加载失败：{e}"));
-                return;
-            }
-        };
-        let Some(pick) = pick_input_device() else {
+        let Some(mut pick) = pick_input_device() else {
             shared.active.store(false, Ordering::SeqCst);
             (shared.callbacks.on_error)("麦克风打不开（无可用输入设备）".into());
             return;
@@ -1650,20 +2001,40 @@ mod win {
         ));
         *shared.device_name.lock().unwrap() = pick.name.clone();
 
-        let (tx, rx) = mpsc::sync_channel::<Vec<f32>>(400);
-        let stream = match pick.format {
-            cpal::SampleFormat::F32 => build_input::<f32>(&pick, tx),
-            cpal::SampleFormat::F64 => build_input::<f64>(&pick, tx),
-            cpal::SampleFormat::I16 => build_input::<i16>(&pick, tx),
-            cpal::SampleFormat::U16 => build_input::<u16>(&pick, tx),
-            cpal::SampleFormat::I32 => build_input::<i32>(&pick, tx),
-            cpal::SampleFormat::U8 => build_input::<u8>(&pick, tx),
-            other => Err(format!("不支持的采样格式 {other:?}")),
+        let stats=Arc::new(MicStats::default());
+        if !alive(&shared) { return; }
+        // WASAPI shared-mode capture still delivers small packets. Reserve space
+        // for scheduler jitter instead of relying on the device minimum.
+        let open = |pick: &MicPick| -> Result<_, String> {
+            const BLOCKS: usize = 512;
+            let (tx, rx) = mpsc::sync_channel::<Vec<f32>>(BLOCKS);
+            let (recycle, free) = mpsc::sync_channel(BLOCKS);
+            for _ in 0..BLOCKS {
+                let _ = recycle.try_send(Vec::with_capacity((rate as usize/50)*chans as usize));
+            }
+            let stream = match pick.format {
+                cpal::SampleFormat::F32 => build_input::<f32>(pick, tx, free, stats.clone(), started),
+                cpal::SampleFormat::F64 => build_input::<f64>(pick, tx, free, stats.clone(), started),
+                cpal::SampleFormat::I16 => build_input::<i16>(pick, tx, free, stats.clone(), started),
+                cpal::SampleFormat::U16 => build_input::<u16>(pick, tx, free, stats.clone(), started),
+                cpal::SampleFormat::I32 => build_input::<i32>(pick, tx, free, stats.clone(), started),
+                cpal::SampleFormat::U8 => build_input::<u8>(pick, tx, free, stats.clone(), started),
+                other => Err(format!("不支持的采样格式 {other:?}")),
+            };
+            let stream = stream?;
+            stream.play().map_err(|e| e.to_string())?;
+            Ok((stream,rx,recycle))
         };
-        let stream = match stream.and_then(|s| {
-            s.play().map_err(|e| e.to_string())?;
-            Ok(s)
-        }) {
+        let original = pick.config.buffer_size;
+        pick.config.buffer_size = cpal::BufferSize::Fixed(rate / 10);
+        let input = open(&pick).or_else(|err| {
+            if !alive(&shared) { return Err(err); }
+            vlog(&format!("mic 100ms buffer unsupported, retry default: {err}"));
+            pick.config.buffer_size = original;
+            open(&pick)
+        });
+        let (stream,rx,recycle) = match input {
+            Err(_) if !alive(&shared) => return,
             Ok(s) => s,
             Err(e) => {
                 shared.active.store(false, Ordering::SeqCst);
@@ -1672,18 +2043,46 @@ mod win {
                 return;
             }
         };
+        if !alive(&shared) { return; }
+        vlog(&format!("timing mic_stream_started ms={} buffer={:?}",started.elapsed().as_millis(),pick.config.buffer_size));
         (shared.callbacks.on_state)("listening");
-
+        // Capture speech during cold initialization; consume buffered frames in order.
+        let models = match load_models(&shared) {
+            Ok(m) => m,
+            Err(e) => {
+                if !alive(&shared) { return; }
+                shared.active.store(false, Ordering::SeqCst);
+                (shared.callbacks.on_error)(format!("语音模型加载失败：{e}"));
+                return;
+            }
+        };
+        if !alive(&shared) { return; }
+        vlog(&format!("timing asr_ready ms={} {}",started.elapsed().as_millis(),stats.snapshot()));
+        models.vad.lock().unwrap().reset();
         let mut resampler = FrameResampler::new(rate);
         let mut gain = 1.0f32;
         let mut barge = BargeDetector::default();
+        // Freefall 部分转写提前开工：自维护语音缓冲，静默 350ms 起
+        // 增量转写+离线完整性判断，完整即派发，不等 VAD 1s 断句。
+        // early_text 记已提前派发的文本，VAD 段到达时去重。
+        let mut partial_buf: Vec<f32> = Vec::new();
+        let mut last_voice_at: Option<Instant> = None;
+        let mut last_partial_at = Instant::now() - Duration::from_secs(1);
+        let mut early_text: Option<String> = None;
+        // 播放期派发闸状态：本段语音是否在播报时捕获、打断检测
+        // 是否确认过真人插话。段处理完即清。
+        let mut origin = ReplyOrigin::default();
         let mut last_level = Instant::now() - Duration::from_millis(200);
         let mut stat_t = Instant::now();
         let (mut stat_max_rms, mut stat_max_peak, mut stat_speech) = (0.0f32, 0.0f32, 0u32);
 
         while alive(&shared) {
             match rx.recv_timeout(Duration::from_millis(200)) {
-                Ok(block) => resampler.push(&block),
+                Ok(block) => {
+                    let mono = strongest_channel(&block, chans as usize);
+                    let _ = recycle.try_send(block);
+                    resampler.push(&mono);
+                },
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
@@ -1714,6 +2113,7 @@ mod win {
                     vlog(&format!(
                         "listen max_rms={stat_max_rms:.6} max_peak={stat_max_peak:.6} gain={gain:.1} speech_frames={stat_speech} speaking={speaking}"
                     ));
+                    vlog(&format!("mic_stats {}",stats.snapshot()));
                     stat_t = now;
                     stat_max_rms = 0.0;
                     stat_max_peak = 0.0;
@@ -1730,11 +2130,78 @@ mod win {
                         "timing barge_in rms={frame_rms:.4} echo={:.4}",
                         barge.echo_rms
                     ));
+                    origin.confirmed = true;
+                    // Cancel the owner of this playback, not a later voice task.
+                    if let Some(flag) = shared.playback_task.lock().unwrap().as_ref() {
+                        flag.store(true, Ordering::Release);
+                    }
                     shared.play_stop.store(true, Ordering::SeqCst);
                     shared.play_buf.lock().unwrap().clear();
                     (shared.callbacks.on_state)("listening");
                 }
-                // ---- 一句话说完（静默满 2 秒由 VAD 断句）
+                // ---- 部分转写提前开工（Freefall 借鉴）
+                // 播放期也保留人声缓冲：打断成功后这段就是新指令，
+                // 不再整段丢弃（旧版 speaking 时清空+段丢弃，用户
+                // 说话打不断就等于没说）。回声由 is_self_echo 过滤。
+                if detected {
+                    // 只认「播报中才开始」的语音段：用户先开口、垫话
+                    // 后响起的续说不算回声捕获，免得误杀真人指令。
+                    let new_speech = last_voice_at
+                        .map_or(true, |lv| now.duration_since(lv) > Duration::from_millis(700));
+                    if new_speech {
+                        let gap = shared.last_spoken_at.lock().unwrap().map(|t| t.elapsed());
+                        origin.begin(speaking, gap);
+                    }
+                    partial_buf.extend_from_slice(&feed);
+                    if partial_buf.len() > SAMPLE_RATE as usize * 30 {
+                        partial_buf.clear();
+                    }
+                    last_voice_at = Some(now);
+                } else if let Some(lv) = last_voice_at {
+                    let silence_ms = now.duration_since(lv).as_millis() as u64;
+                    let dur = partial_buf.len() as f32 / SAMPLE_RATE as f32;
+                    if silence_ms >= 350
+                        && dur >= 0.5
+                        && now.duration_since(last_partial_at) >= Duration::from_millis(300)
+                    {
+                        last_partial_at = now;
+                        let last = shared.last_spoken.lock().unwrap().clone();
+                        let text = transcribe(
+                            &models,
+                            &partial_buf,
+                            &last,
+                            recently_spoke(&shared), origin,
+                        );
+                        let decision =
+                            super::super::freefall::assess_partial(&text, silence_ms);
+                        vlog(&format!(
+                            "partial {text:?} silence={silence_ms} complete={} reason={}",
+                            decision.complete, decision.reason
+                        ));
+                        if permission_reply(&normalize_transcript_key(&text)).is_none()
+                            && (is_stop_command(&text)||!["点击","勾选","点一下","聚焦","输入","打开","关闭","删除","发送"].iter().any(|verb|text.contains(verb)))
+                            && decision.addressed
+                            && decision.complete
+                            && !text.is_empty()
+                            && playback_dispatch_allowed(
+                                origin.during_playback,
+                                origin.confirmed,
+                                &text,
+                            )
+                        {
+                            early_text = Some(text.clone());
+                            partial_buf.clear();
+                            last_voice_at = None;
+                            if alive(&shared) { (shared.callbacks.on_utterance)(text,None); }
+                        }
+                    }
+                    if silence_ms > 2500 {
+                        origin = ReplyOrigin::default();
+                        partial_buf.clear();
+                        last_voice_at = None;
+                    }
+                }
+                // ---- 一句话说完（静默满 1 秒由 VAD 断句；提前派发过的去重）
                 loop {
                     let segment = {
                         let vad = models.vad.lock().unwrap();
@@ -1752,6 +2219,7 @@ mod win {
                         }
                     };
                     let Some(samples) = segment else { break };
+                    let segment_origin = std::mem::take(&mut origin);
                     let dur = samples.len() as f32 / SAMPLE_RATE as f32;
                     vlog(&format!(
                         "segment dur={dur:.2} peak={:.4} speaking={}",
@@ -1761,27 +2229,57 @@ mod win {
                     if dur < 0.3 || dur > MAX_UTTERANCE {
                         continue;
                     }
-                    if shared.speaking.load(Ordering::SeqCst) {
-                        continue; // 播放期的段多半是自己的回声
-                    }
+                    // 播放期的段不再整段丢弃：转写后靠 is_self_echo
+                    // 滤自家回声，真人新指令照常派发（派发即停播旧轮）。
                     let last = shared.last_spoken.lock().unwrap().clone();
-                    let text = transcribe(&models, &samples, &last);
+                    let text = transcribe(
+                        &models,
+                        &samples,
+                        &last,
+                        recently_spoke(&shared), segment_origin,
+                    );
                     vlog(&format!("transcript {text:?}"));
-                    if !text.is_empty() {
-                        (shared.callbacks.on_utterance)(text);
+                    partial_buf.clear();
+                    last_voice_at = None;
+                    // 已提前派发同一句：VAD 段只作确认，不重复派发。
+                    // 段文本明显更长（用户续说了）则照常派发完整句。
+                    let gate_ok = playback_dispatch_allowed(
+                        segment_origin.during_playback,
+                        segment_origin.confirmed,
+                        &text,
+                    );
+                    if !gate_ok && !text.is_empty() {
+                        vlog(&format!(
+                            "transcript dropped playback echo (no barge) {text:?}"
+                        ));
+                    }
+
+                    let dup = early_text.take().is_some_and(|e| {
+                        text == e || (text.contains(&e) && text.chars().count() <= e.chars().count() + 2)
+                    });
+                    if dup {
+                        vlog("transcript dup of early partial, skipped");
+                    } else if gate_ok && !text.is_empty() {
+                        if alive(&shared) { (shared.callbacks.on_utterance)(text,
+                                segment_origin.began.filter(|_|segment_origin.quiet_start && !segment_origin.during_playback)); }
                     }
                 }
             }
         }
         drop(stream);
-        models.vad.lock().unwrap().reset();
+        vlog(&format!("mic_end {}",stats.snapshot()));
+        if shared.generation.load(Ordering::SeqCst)==generation || !shared.active.load(Ordering::SeqCst) {
+            models.vad.lock().unwrap().reset();
+        }
     }
 
     // ------------------------------------------------------------ 合成
 
-    fn synth_matcha(models: &Models, sentence: &str, pitch: f32) -> Result<Vec<f32>, String> {
+    fn synth_matcha(dir: &Path, models: &Models, sentence: &str, pitch: f32) -> Result<Vec<f32>, String> {
         let (samples, src_rate) = {
-            let tts = models.tts.lock().unwrap();
+            let mut guard = models.tts.lock().unwrap();
+            if guard.is_none() { *guard = Some(offline_tts(dir)?); }
+            let tts = guard.as_ref().ok_or("离线语音模型未就绪")?;
             let gen = sherpa_onnx::GenerationConfig {
                 sid: 0,
                 speed: 1.05,
@@ -1885,14 +2383,28 @@ mod win {
 
     /// edge-tts 直连合成一句 -> f32 PCM @24k。失败抛 Err 由上层回退 Matcha。
     /// 403 且带 Date 头时校正时钟偏移重试一次（与上游 drm 同理）。
-    fn synth_edge(shared: &Arc<Shared>, sentence: &str, voice: &str, interruptible: bool) -> Result<Vec<f32>, String> {
+    fn synth_edge(shared: &Arc<Shared>, sentence: &str, voice: &str, interruptible: bool, warm: &mut EdgeWarm) -> Result<Vec<f32>, String> {
         let deadline = Instant::now() + EDGE_TIMEOUT;
         let mut last_err = String::new();
+        let mut socket = warm.take().and_then(|rx| {
+            let until = Instant::now() + Duration::from_millis(1300);
+            while Instant::now() < until && !shared.play_stop.load(Ordering::SeqCst) {
+                match rx.recv_timeout(Duration::from_millis(40)) {
+                    Ok((at,ws)) if at.elapsed() < Duration::from_secs(4) => return Some(ws),
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    _ => break,
+                }
+            }
+            None
+        });
         for attempt in 0..2 {
-            match synth_edge_once(shared, sentence, voice, deadline, interruptible) {
+            if interruptible && shared.play_stop.load(Ordering::SeqCst) { return Err("播报已停止".into()); }
+            let reused = socket.is_some();
+            if reused { vlog("timing edge_ready reused=true"); }
+            match synth_edge_once(shared, sentence, voice, deadline, interruptible, socket.take()) {
                 Ok(samples) => return Ok(samples),
                 Err(e) => {
-                    let retryable = e.starts_with("edge-tts 403");
+                    let retryable = reused || e.starts_with("edge-tts 403");
                     last_err = e;
                     if attempt == 0 && retryable && Instant::now() < deadline {
                         continue;
@@ -1904,13 +2416,22 @@ mod win {
         Err(last_err)
     }
 
-    fn synth_edge_once(
-        shared: &Arc<Shared>,
-        sentence: &str,
-        voice: &str,
-        deadline: Instant,
-        interruptible: bool,
-    ) -> Result<Vec<f32>, String> {
+    type EdgeSocket = tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<TcpStream>>;
+    pub(super) type EdgeWarm = Option<mpsc::Receiver<(Instant, EdgeSocket)>>;
+
+    fn prepare_edge() -> EdgeWarm {
+        let (tx,rx)=mpsc::sync_channel(1);
+        std::thread::Builder::new().name("voice-edge-connect".into()).spawn(move || {
+            let t=Instant::now();
+            if let Ok(socket)=connect_edge(t+EDGE_TIMEOUT) {
+                vlog(&format!("timing edge_connected ms={}",t.elapsed().as_millis()));
+                let _=tx.send((Instant::now(),socket));
+            }
+        }).ok()?;
+        Some(rx)
+    }
+
+    fn connect_edge(deadline: Instant) -> Result<EdgeSocket,String> {
         use tungstenite::client::IntoClientRequest;
         let url = format!(
             "wss://{EDGE_HOST}/consumer/speech/synthesize/readaloud/edge/v1\
@@ -1949,7 +2470,7 @@ mod win {
             }
         }
         let tcp = dial_edge(deadline)?;
-        let (mut ws, _resp) = tungstenite::client_tls(req, tcp).map_err(|e| match e {
+        let (ws, _resp) = tungstenite::client_tls(req, tcp).map_err(|e| match e {
             tungstenite::HandshakeError::Failure(tungstenite::Error::Http(resp)) => {
                 let status = resp.status().as_u16();
                 if status == 403 {
@@ -1971,6 +2492,21 @@ mod win {
             other => format!("edge-tts 握手失败：{other}"),
         })?;
 
+        Ok(ws)
+    }
+
+    fn synth_edge_once(
+        shared: &Arc<Shared>,
+        sentence: &str,
+        voice: &str,
+        deadline: Instant,
+        interruptible: bool,
+        prepared: Option<EdgeSocket>,
+    ) -> Result<Vec<f32>, String> {
+        let mut ws=match prepared {Some(ws)=>ws, None=>connect_edge(deadline)?};
+        if interruptible && shared.play_stop.load(Ordering::SeqCst) {
+            return Err("edge-tts 被打断".into());
+        }
         let ts = edge_timestamp();
         let config_msg = format!(
             "X-Timestamp:{ts}\r\nContent-Type:application/json; charset=utf-8\r\nPath:speech.config\r\n\r\n\
@@ -2115,7 +2651,9 @@ mod win {
             $s.SetOutputToWaveFile($env:CORE_TTS_WAV); \
             $s.Speak($env:CORE_TTS_TEXT); \
             $s.Dispose()";
+        use std::os::windows::process::CommandExt as _;
         let out = std::process::Command::new("powershell.exe")
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
             .args(["-NoProfile", "-NonInteractive", "-Command", script])
             .env("CORE_TTS_TEXT", sentence)
             .env("CORE_TTS_WAV", &wav)
@@ -2146,6 +2684,7 @@ mod win {
         sentence: &str,
         sel: &TtsSelection,
         interruptible: bool,
+        warm: &mut EdgeWarm,
     ) -> Result<Vec<f32>, String> {
         let t0 = Instant::now();
         let chars = sentence.chars().count();
@@ -2168,8 +2707,9 @@ mod win {
         ));
         let mut last_err = String::new();
         for engine in sel.fallback_order() {
+            if interruptible && shared.play_stop.load(Ordering::SeqCst) {return Err("播报已停止".into());}
             let result = match engine {
-                "edge" => synth_edge(shared, sentence, &sel.voice, interruptible),
+                "edge" => synth_edge(shared, sentence, &sel.voice, interruptible, warm),
                 "matcha" => {
                     // 懒加载：只有真正走到离线路才加载全部模型，
                     // edge/系统语音试听不再先等约 9 秒模型加载。
@@ -2182,7 +2722,7 @@ mod win {
                         }
                     }
                     match models.as_deref() {
-                        Some(m) => synth_matcha(m, sentence, sel.offline_pitch()),
+                        Some(m) => synth_matcha(&shared.model_dir, m, sentence, sel.offline_pitch()),
                         None => Err("离线模型未加载".into()),
                     }
                 }
@@ -2247,26 +2787,34 @@ mod win {
     ) -> bool {
         // 串行化播报流：上一流没播完/没被打断前，下一流排队
         let _speak_guard = shared.speak_lock.lock().unwrap();
+        if super::super::stopped() { return false; }
         let t0 = Instant::now();
         let gen = shared.speak_gen.fetch_add(1, Ordering::SeqCst) + 1;
         // 不预加载模型：edge/系统语音不依赖本机模型，离线路在
         // synth_sentence 里懒加载。
-        let models = shared.models.lock().unwrap().clone();
+        let models = shared.models.try_lock().ok().and_then(|m| m.clone());
         shared.last_spoken.lock().unwrap().clear();
+        // 不清 last_spoken_at：上一流刚播完的回声窗口要延续到
+        // 本流第一句入队，否则流间隙回声碎片能开新轮。
         shared.play_stop.store(false, Ordering::SeqCst);
         shared.barge_armed.store(false, Ordering::SeqCst);
 
-        let result = speak_stream_inner(shared, models.clone(), sentence_rx, sel, gen, t0);
+        if super::super::stopped() { return false; }
+        *shared.playback_task.lock().unwrap() = super::super::current_stop_flag();
+        let result = speak_stream_inner(shared, models, sentence_rx, sel, gen, t0);
+        shared.playback_task.lock().unwrap().take();
 
         shared.speaking.store(false, Ordering::SeqCst);
         shared.barge_armed.store(false, Ordering::SeqCst);
         shared.play_buf.lock().unwrap().clear();
         if shared.active.load(Ordering::SeqCst) {
-            // 清掉播放期回声在 VAD 里攒的段
-            if let Some(m) = &models {
-                m.vad.lock().unwrap().reset();
-            }
+            // The listener owns segmentation. Resetting VAD here loses an
+            // in-progress user interruption; ReplyOrigin filters playback echo.
             (shared.callbacks.on_state)("listening");
+        }
+        // 回声窗口从播完起算：尾音/混响被麦收回多在播完后几秒
+        if !shared.last_spoken.lock().unwrap().is_empty() {
+            *shared.last_spoken_at.lock().unwrap() = Some(Instant::now());
         }
         vlog(&format!(
             "timing speak_stream_done ok={result} ms={}",
@@ -2288,6 +2836,9 @@ mod win {
         gen: u64,
         t0: Instant,
     ) -> bool {
+        let mut warm = if sel.engine == "edge" && shared.active.load(Ordering::Acquire) {
+            prepare_edge()
+        } else { None };
         let host = cpal::default_host();
         let Some(device) = host.default_output_device() else {
             (shared.callbacks.on_error)("扬声器打不开（无默认输出设备）".into());
@@ -2353,7 +2904,7 @@ mod win {
         }
         // 生产者线程：收句→清洗分句→合成→入队（容量 2 预取）。
         // 当前句播放期间下一句已在合成，消除句间空档。
-        let (tx, rx) = mpsc::sync_channel::<Option<Vec<f32>>>(2);
+        let (tx, rx) = mpsc::sync_channel::<Option<(String, Vec<f32>)>>(2);
         {
             let shared = shared.clone();
             let mut models = models.clone();
@@ -2377,16 +2928,12 @@ mod win {
                             }
                             if first {
                                 first = false;
-                                shared.speaking.store(true, Ordering::SeqCst);
-                                shared.thinking.store(false, Ordering::SeqCst);
-                                (shared.callbacks.on_state)("speaking");
                                 vlog(&format!(
                                     "timing first_sentence_synth ms_since_stream={}",
                                     t0.elapsed().as_millis()
                                 ));
                             }
-                            shared.last_spoken.lock().unwrap().push_str(&sentence);
-                            let samples = match synth_sentence(&shared, &mut models, &sentence, &sel, true) {
+                            let samples = match synth_sentence(&shared, &mut models, &sentence, &sel, true, &mut warm) {
                                 Ok(s) => s,
                                 Err(e) => {
                                     vlog(&format!("tts synth error {e}"));
@@ -2398,7 +2945,7 @@ mod win {
                                 if !stream_alive(&shared, gen) {
                                     break 'outer;
                                 }
-                                match tx.try_send(Some(samples.clone())) {
+                                match tx.try_send(Some((sentence.to_string(), samples.clone()))) {
                                     Ok(()) => break,
                                     Err(mpsc::TrySendError::Full(_)) => {
                                         std::thread::sleep(Duration::from_millis(100));
@@ -2414,18 +2961,34 @@ mod win {
         }
         let mut play_started = false;
         while stream_alive(shared, gen) {
-            match rx.recv_timeout(Duration::from_millis(200)) {
-                Ok(Some(samples)) => {
-                    if !play_started && !samples.is_empty() {
+            // A live producer can wait for a tool for minutes after the acknowledgement.
+            if play_started && shared.play_buf.lock().unwrap().is_empty() {
+                play_started = false;
+                *shared.last_spoken_at.lock().unwrap() = Some(Instant::now());
+                shared.barge_armed.store(false, Ordering::SeqCst);
+                shared.speaking.store(false, Ordering::SeqCst);
+                if shared.active.load(Ordering::SeqCst) {
+                    (shared.callbacks.on_state)("listening");
+                }
+            }
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(Some((sentence, samples))) => {
+                    if samples.is_empty() || !stream_alive(shared, gen) { continue; }
+                    shared.last_spoken.lock().unwrap().push_str(&sentence);
+                    *shared.last_spoken_at.lock().unwrap() = Some(Instant::now());
+                    if !play_started {
                         play_started = true;
+                        shared.speaking.store(true, Ordering::SeqCst);
+                        shared.thinking.store(false, Ordering::SeqCst);
+                        (shared.callbacks.on_state)("speaking");
                         vlog(&format!(
                             "timing play_start ms_since_stream={}",
                             t0.elapsed().as_millis()
                         ));
-                        // 开播 0.8 秒后才武装打断，避免开头回声误触发
+                        // 开播 0.3 秒后武装打断，兼顾回声与响应速度
                         let shared_arm = shared.clone();
                         std::thread::spawn(move || {
-                            std::thread::sleep(Duration::from_millis(800));
+                            std::thread::sleep(Duration::from_millis(300));
                             if shared_arm.speaking.load(Ordering::SeqCst)
                                 && shared_arm.speak_gen.load(Ordering::SeqCst) == gen
                             {
@@ -2433,7 +2996,10 @@ mod win {
                             }
                         });
                     }
-                    shared.play_buf.lock().unwrap().extend(samples);
+                    let mut buf = shared.play_buf.lock().unwrap();
+                    if !stream_alive(shared, gen) { return false; }
+                    buf.extend(samples);
+                    drop(buf);
                     // 等缓冲降到 0.4 秒以下再取下一句，防堆太多打断不干净；
                     // 等待期间生产者继续预合成后续句。
                     while stream_alive(shared, gen) {
@@ -2528,12 +3094,21 @@ mod tests {
         for _ in 0..200 {
             assert!(!b.update(true, true, true, 0.005));
         }
-        // 持续真人声（rms 约 0.1）12 帧打断
+        // 持续真人声 6 帧（约 0.2 秒）打断；中等电平 0.03 也能打断
         let mut fired = false;
-        for _ in 0..12 {
+        for _ in 0..6 {
             fired = b.update(true, true, true, 0.1);
         }
         assert!(fired);
+        let mut b2 = BargeDetector::default();
+        for _ in 0..50 {
+            assert!(!b2.update(true, true, true, 0.005));
+        }
+        let mut fired2 = false;
+        for _ in 0..6 {
+            fired2 = b2.update(true, true, true, 0.03);
+        }
+        assert!(fired2);
     }
 
     #[test]
@@ -2585,10 +3160,131 @@ mod tests {
         assert_eq!(strip_sensevoice_tags("没有标签"), "没有标签");
         assert!(is_self_echo("今天天气不错", "嗯，今天天气不错，适合出门。"));
         assert!(!is_self_echo("明天呢", "今天天气不错"));
-        assert!(!is_self_echo("你好", "你好呀你好呀")); // 太短不判自听
+        // 2026-12-17 自听循环修复：短回声也判（旧 ≥4 字门槛全漏）
+        assert!(is_self_echo("你好", "你好呀你好呀"));
+        assert!(is_self_echo("好", "好。"));
+        assert!(is_self_echo("马上", ""));
+        assert!(is_self_echo("稍等", "稍等。"));
+        assert!(is_self_echo("我看看。", ""));
+        assert!(is_self_echo("让我想想", ""));
+        assert!(is_self_echo("想想", "")); // 垫话片段
+        assert!(!is_self_echo("打开微信", "好，打开QQ音乐播放。"));
+        assert!(!is_self_echo("播放一首歌", ""));
         let n = normalize_for_asr(&[0.1, -0.05]);
         assert!((peak(&n) - 0.7).abs() < 1e-6);
         assert_eq!(normalize_for_asr(&[0.9]), vec![0.9]);
+    }
+
+    #[test]
+    fn echo_fragments_never_dispatch() {
+        // 2026-12-17 实证日志碎片原话：一条都不许开新轮
+        for frag in ["啊", "嗯", "谁是你", "是", "谢谢", "好", "这个",
+                     "这是你", "。", "不", "马上", "稍等", "我看看", ""] {
+            assert!(is_fragment_or_blacklisted(frag), "{frag:?}");
+            assert!(!is_meaningful_utterance(frag, true), "{frag:?}");
+            assert!(!is_meaningful_utterance(frag, false), "{frag:?}");
+        }
+        // 回声窗口内 ≤3 字非白名单按碎片丢；窗口外短答复放行
+        assert!(!is_meaningful_utterance("微信", true));
+        assert!(is_meaningful_utterance("微信", false));
+        // 回声窗口内只有停播类放行；短答复/问句按回声碎片丢
+        for ok in ["停止", "暂停", "别说了"] {
+            assert!(is_meaningful_utterance(ok, true), "{ok:?}");
+        }
+        for frag in ["没有", "对", "可以", "继续", "几点", "为什么", "不要"] {
+            assert!(!is_meaningful_utterance(frag, true), "{frag:?}");
+            assert!(is_meaningful_utterance(frag, false), "{frag:?}");
+        }
+        // 播放期派发闸：11:33 实证碎片无打断确认不派发
+        for frag in ["两个人都行。", "没有。", "打开微信"] {
+            assert!(!playback_dispatch_allowed(true, false, frag), "{frag:?}");
+            assert!(playback_dispatch_allowed(true, true, frag), "{frag:?}");
+            assert!(playback_dispatch_allowed(false, false, frag), "{frag:?}");
+        }
+        assert!(playback_dispatch_allowed(true, false, "停下"));
+        // 正常指令不受影响
+        for ok in ["打开微信", "播放一首歌", "打开QQ音乐播放",
+                   "DeepSeek Harness必要的插件都有哪些"] {
+            assert!(is_meaningful_utterance(ok, true), "{ok:?}");
+            assert!(!is_fragment_or_blacklisted(ok), "{ok:?}");
+        }
+    }
+
+    #[test]
+    fn followups_after_ack_are_not_echo() {
+        let mut gap = ReplyOrigin::default();
+        gap.begin(false, Some(Duration::from_millis(850)));
+        for q in ["打开了吗？","做到哪一步了？","你好。"] {
+            assert!(gap.accepts(q,q,"好。",true));
+            assert!(task_check(&normalize_transcript_key(q)));
+        }
+        assert!(!gap.accepts("我看看。","我看看。","我看看。",true));
+        let mut playing = ReplyOrigin::default();
+        playing.begin(true,None);
+        assert!(!playing.accepts("你好","你好","你好。",true));
+    }
+
+    #[test]
+    fn short_replies_require_quiet_onset_or_confirmed_interruption() {
+        let mut tail = ReplyOrigin::default();
+        tail.begin(false, Some(Duration::from_millis(100)));
+        let mut quiet = ReplyOrigin::default();
+        quiet.begin(false, Some(Duration::from_millis(650)));
+        let mut playing = ReplyOrigin::default();
+        playing.begin(true, None);
+        let confirmed = ReplyOrigin { confirmed: true, ..playing };
+        for word in ["好", "对", "可以", "继续", "微信", "不对", "换一个", "等一下"] {
+            let spoken = format!("好的，等一下，{}。", word);
+            assert!(!tail.accepts(word, word, &spoken, true), "{word}");
+            assert!(!playing.accepts(word, word, &spoken, true), "{word}");
+            assert!(quiet.accepts(word, word, &spoken, true), "{word}");
+            assert!(confirmed.accepts(word, word, &spoken, true), "{word}");
+        }
+        for echo in ["嗯", "啊", "我看看", "稍等", "让我想想", "谢谢", "马上", "。"] {
+            assert!(!quiet.accepts(echo, echo, "", true), "{echo}");
+            assert!(!confirmed.accepts(echo, echo, "", true), "{echo}");
+        }
+        assert!(playing.accepts("停止", "停止", "正在查询", true));
+        assert!(!playing.accepts("打开微信", "打开微信", "", true));
+        assert!(!quiet.accepts("打开微信", "打开微信", "打开微信", true));
+        assert!(quiet.accepts("打开微信", "打开微信", "打开微信", false));
+    }
+
+    #[test]
+    fn audio_queue_preserves_startup_frames() {
+        let mut audio = FrameResampler::new(16_000);
+        let mut stereo = vec![0.0; 2*FRAME];
+        for pair in stereo.chunks_exact_mut(2) { pair[1]=0.25; }
+        for _ in 0..4 { audio.push(&strongest_channel(&stereo,2)); }
+        for _ in 0..3 {
+            let frame=audio.next_frame().unwrap();
+            assert!(frame.iter().all(|v| (*v-0.25).abs()<0.001));
+        }
+    }
+
+    #[test]
+    fn hotwords_fix_tech_names() {
+        assert_eq!(apply_hotwords("帮我打开chaGPT。"),"帮我打开ChatGPT。");
+        assert_eq!(apply_hotwords("打开tuneflow"),"打开ToonFlow");
+        assert_eq!(apply_hotwords("介绍TuneFlow"),"介绍TuneFlow");
+        assert_eq!(apply_hotwords("我现在开展什么软件？"),"我现在开着什么软件？");
+        assert_eq!(apply_hotwords("开展软件开发工作"),"开展软件开发工作");
+        // 2026-12-17 实证转写错法原话
+        assert_eq!(
+            apply_hotwords("deept hunts必要的插件都有哪些"),
+            "DeepSeek Harness必要的插件都有哪些"
+        );
+        assert_eq!(
+            apply_hotwords("deept honor必要的插件"),
+            "DeepSeek Harness必要的插件"
+        );
+        assert_eq!(
+            apply_hotwords("deep sick harness必要的插件"),
+            "DeepSeek Harness必要的插件"
+        );
+        assert_eq!(apply_hotwords("用codex和work buddy"), "用Codex和WorkBuddy");
+        assert_eq!(apply_hotwords("打开qq 音乐"), "打开QQ音乐");
+        assert_eq!(apply_hotwords("今天天气怎么样"), "今天天气怎么样");
     }
 
     #[test]

@@ -35,6 +35,7 @@ fn is_brain_route(route: &str) -> bool {
             | "/job"
             | "/candidates"
             | "/chat"
+            | "/chat/cancel"
             | "/approve"
             | "/settings"
             | "/api-key"
@@ -193,7 +194,7 @@ fn handle(
             let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("");
             let approved = body.get("approved").and_then(|v| v.as_bool()).unwrap_or(false);
             let remember = body.get("remember").and_then(|v| v.as_bool()).unwrap_or(false);
-            let ok = gate.approvals.decide_remember(id, approved, remember);
+            let ok = gate.approvals.decide_scoped(id, approved, remember, body["taskOnly"].as_bool().unwrap_or(false));
             respond_origin(&mut stream, if ok { 200 } else { 404 }, &serde_json::json!({"ok": ok}), &origin);
         }
         ("POST", "/audit") => {
@@ -228,6 +229,7 @@ pub fn start(gate: Arc<Gate>, scheduler: Arc<Scheduler>, token: String) -> std::
     let paths = Paths::new(gate.roots.home.clone(), gate.roots.repo_root.clone());
     let brain = BrainService::new(paths, gate.clone(), exec.clone(), scheduler.clone());
     brain.schedule_distill(60);
+    super::brain::inventory::start(brain.paths.clone());
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
     let port = listener.local_addr()?.port();
     let token_clone = token.clone();
@@ -257,6 +259,7 @@ mod tests {
     fn voice_preview_is_brain_route() {
         // 2026-12-16 设置试听静默 404 根因：brain.handle 有路由，
         // 但 is_brain_route 白名单漏了 /voice/preview，请求落到 404。
+        assert!(is_brain_route("/chat/cancel"));
         assert!(is_brain_route("/voice/preview"));
         assert!(is_brain_route("/voice/start"));
         assert!(is_brain_route("/voice/stop"));
