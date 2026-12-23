@@ -1,6 +1,6 @@
 [package]
 name = "core"
-version = "2.4.0"
+version = "2.5.2"
 edition = "2021"
 description = "Core — Local Agent (v2 Tauri shell)"
 license = "CC-BY-NC-4.0"
@@ -34,6 +34,7 @@ custom-protocol = ["tauri/custom-protocol"]
 [target.'cfg(windows)'.dependencies]
 webview2-com = "0.39"
 windows-core = "0.62"
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Accessibility", "Win32_UI_WindowsAndMessaging"] }
 
 # 语音通话模式（core/voice.rs，仅 Windows；非 Windows 降级不拉取）：
 # - sherpa-onnx：SenseVoice 离线识别 + Silero VAD + Matcha TTS。
