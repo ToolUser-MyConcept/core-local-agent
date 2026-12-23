@@ -251,8 +251,39 @@ input:focus, textarea:focus { border-color: #7fc4ff; }
   display: flex; flex-direction: column; gap: 8px;
 }
 .approval-window h3 { margin: 0; }
+.approval-window pre { min-height: 38px; margin: 0; }
+.approval-window .approval-actions { flex-wrap: wrap; gap: 6px; margin-top: 4px; }
+.approval-window .approval-actions button { padding: 6px 9px; font-size: 13px; }
+.approval-scope { color: #b6defe; font-size: 12px; line-height: 1.45; max-height: 66px; overflow: auto; overflow-wrap: anywhere; }
 .approval-window pre {
   flex: 1; overflow: auto; padding: 10px; border-radius: 8px;
   background: rgba(0, 0, 0, 0.4); font-size: 12.5px;
   white-space: pre-wrap; word-break: break-all; user-select: text;
 }
+
+.task-log {
+  align-self:flex-start; flex:none; width:min(94%,360px); border-radius:14px;
+  overflow:hidden; color:#c1cddd; background:rgba(22,27,39,.86);
+  font-size:12px; font-variant-numeric:tabular-nums;
+}
+.task-log.live { border-color:rgba(117,197,251,.36); }
+.task-head {
+  display:flex; align-items:center; gap:9px; width:100%; padding:10px 12px;
+  background:transparent; border:0; color:inherit; text-align:left;
+}
+.task-head strong {font-size:13px; font-weight:600; color:#e3efff;}
+.task-head time { margin-left:auto; white-space:nowrap; }
+.task-log ol {list-style:none; margin:0 12px; padding:5px 0 8px; border-top:1px solid #ffffff20;}
+.task-log li {display:flex; gap:10px; align-items:baseline; padding:4px 0;}
+.task-no {color:#96a7be; font-size:11px;}
+.task-label {flex:1; overflow-wrap:anywhere; color:#edf1f8; font-size:13px;}
+.task-outcome {white-space:nowrap;}
+.task-log .ok .task-outcome {color:#8fdec1;}
+.task-log .running .task-outcome,.task-log.live strong {color:#97d9ff;}
+.task-log .failed .task-outcome,.task-warn,.task-log.approval strong,
+.task-log.approval .running .task-outcome {color:#ffcc8e;}
+.task-pulse {flex:none; width:7px; height:7px; border-radius:50%; background:#78caff;
+  box-shadow:0 0 8px #78caff80; animation:task-glow 1.4s ease-in-out infinite alternate;}
+.approval .task-pulse {background:#ffcc8e; box-shadow:0 0 8px #ffcc8e70;}
+@keyframes task-glow {to {opacity:.45;}}
+@media (prefers-reduced-motion:reduce) {.task-pulse {animation:none;}}

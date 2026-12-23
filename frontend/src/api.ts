@@ -14,7 +14,10 @@ export interface CoreState {
   sandbox_mode: "readonly" | "workspace" | "unrestricted";
   approval_policy: "always" | "on_escalation" | "never";
   approval_cache: string[];
+  hard_allowlist: string[];
   think_level: "off" | "low" | "medium" | "high";
+  running_apps_enabled: boolean;
+  desktop_awareness_enabled: boolean;
   activity_collection_enabled: boolean;
   candidates: number;
   voice_state: string;
@@ -139,15 +142,16 @@ export const api = {
   events: (since: number) =>
     call<{ events: CoreEvent[]; seq: number }>("GET", `/events?since=${since}`),
   chat: (text: string) => call<{ job: string }>("POST", "/chat", { text }),
+  cancelChat: (job: string) => call<{ ok: boolean }>("POST", "/chat/cancel", { job }),
   job: (id: string) =>
-    call<{ status: string; answer: string; error: string }>(
+    call<import("./TaskProgress").Progress & { status: string; answer: string; error: string }>(
       "GET",
       `/job?id=${encodeURIComponent(id)}`,
     ),
-  approve: async (id: string, approved: boolean, remember = false) => {
+  approve: async (id: string, approved: boolean, remember = false, taskOnly = false) => {
     // Rust 审批注册表优先（Tauri command 直连）；HTTP 审批兜底
     try {
-      const ok = await invoke<boolean>("approval_decide", { id, approved, remember });
+      const ok = await invoke<boolean>("approval_decide", { id, approved, remember, taskOnly });
       if (ok) return { ok: true };
     } catch {
       /* 继续兜底 */
@@ -156,18 +160,18 @@ export const api = {
       const resp = await fetch(gateBase + "/approval/decide", {
         method: "POST",
         headers: { "Content-Type": "application/json", "X-Core-Token": gateToken },
-        body: JSON.stringify({ id, approved, remember }),
+        body: JSON.stringify({ id, approved, remember, taskOnly }),
       });
       if (resp.ok) return { ok: true };
     }
-    return call<{ ok: boolean }>("POST", "/approve", { id, approved, remember });
+    return call<{ ok: boolean }>("POST", "/approve", { id, approved, remember, taskOnly });
   },
   gatePending: async (): Promise<
-    { id: string; title: string; detail: string; cacheable?: boolean }[]
+    { id: string; title: string; detail: string; cacheable?: boolean; voice_once?: boolean; task_scope?: string }[]
   > => {
     try {
       return await invoke<
-        { id: string; title: string; detail: string; cacheable?: boolean }[]
+        { id: string; title: string; detail: string; cacheable?: boolean; voice_once?: boolean; task_scope?: string }[]
       >("approval_pending");
     } catch {
       /* 继续 HTTP 兜底 */
@@ -178,7 +182,7 @@ export const api = {
     });
     if (!resp.ok) return [];
     const data = (await resp.json()) as {
-      pending: { id: string; title: string; detail: string; cacheable?: boolean }[];
+      pending: { id: string; title: string; detail: string; cacheable?: boolean; voice_once?: boolean; task_scope?: string }[];
     };
     return data.pending ?? [];
   },
@@ -190,6 +194,7 @@ export const api = {
       error?: string;
       need_provider?: boolean;
       options?: string[];
+      restarting?: boolean;
       state?: CoreState;
     }>("POST", "/api-key", { key, provider }),
   candidates: () => call<{ candidates: Candidate[] }>("GET", "/candidates"),

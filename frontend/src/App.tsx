@@ -49,7 +49,10 @@ function Orb({ state, black }: { state: string; black?: boolean }) {
   );
 }
 
+import { TaskProgress, type Progress } from "./TaskProgress";
+
 interface Msg {
+  progress?: Progress;
   role: "user" | "assistant" | "system";
   text: string;
   date?: string;
@@ -62,6 +65,8 @@ interface Approval {
   title: string;
   detail: string;
   cacheable?: boolean;
+  task_scope?: string;
+  voice_once?: boolean;
 }
 
 /** 事件轮询：状态、审批、语音状态统一从 Python 服务拉取。 */
@@ -138,6 +143,25 @@ function Panel() {
   const [input, setInput] = useState("");
   const [status, setStatus] = useState("");
   const [busy, setBusy] = useState(false);
+  const [progress, setProgress] = useState<Progress | null>(null);
+  const follow = useRef(true);
+  const currentJob = useRef<string>("");
+  const stopRequested = useRef(false);
+  const stopTask = async () => {
+    stopRequested.current = true;
+    setStatus("正在停止…");
+    const id = currentJob.current;
+    if (!id) return;
+    try {
+      const res = await api.cancelChat(id);
+      if (!res.ok) throw new Error("取消请求未确认");
+    } catch {
+      if (currentJob.current === id) {
+        stopRequested.current = false;
+        setStatus("停止请求失败，请重试");
+      }
+    }
+  };
   const [approval, setApproval] = useState<Approval | null>(null);
   const [orbState, setOrbState] = useState("idle");
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -170,8 +194,8 @@ function Panel() {
   }, [state !== null]);
 
   useEffect(() => {
-    scrollRef.current?.scrollTo({ top: 1e9 });
-  }, [msgs, status]);
+    if (follow.current) scrollRef.current?.scrollTo({ top: 1e9 });
+  }, [msgs, status, progress?.steps.length, progress?.phase]);
 
   // 第二阶段：轮询 Rust 审批注册表
   useEffect(() => {
@@ -184,7 +208,7 @@ function Panel() {
         setApproval((cur) =>
           cur && pending.some((p) => p.id === cur.id)
             ? cur
-            : { id: pending[0].id, title: pending[0].title, detail: pending[0].detail, cacheable: pending[0].cacheable },
+            : { id: pending[0].id, title: pending[0].title, detail: pending[0].detail, cacheable: pending[0].cacheable, voice_once: pending[0].voice_once, task_scope: pending[0].task_scope },
         );
       }
     }, 800);
@@ -196,7 +220,7 @@ function Panel() {
   }, [state !== null]);
 
   useEvents((e) => {
-    if (e.type === "status") setStatus(String(e.text ?? ""));
+
     if (e.type === "approval")
       setApproval({
         id: String(e.id),
@@ -212,46 +236,46 @@ function Panel() {
   const sendText = async (raw: string) => {
     const text = raw.trim();
     if (!text || busy) return;
+    follow.current = true;
     setInput("");
     setHistTab("today");
     setCurrent((m) => [...m, { role: "user", text }]);
     setGroups((g) => ({ ...g, today: [...g.today, { role: "user", text }] }));
     setBusy(true);
-    setOrbState("thinking");
-    setStatus(t("thinking", lang));
+    setProgress({phase:"sending", elapsed:0, steps:[]});
+    setStatus("");
+    let latest: Progress | undefined;
     try {
       const { job } = await api.chat(text);
+      currentJob.current = job;
+      if (stopRequested.current) await stopTask();
       for (;;) {
         const rec = await api.job(job);
-        if (rec.status === "done") {
-          setCurrent((m) => [...m, { role: "assistant", text: rec.answer }]);
-          setGroups((g) => ({
-            ...g,
-            today: [...g.today, { role: "assistant", text: rec.answer }],
-          }));
+        latest = {phase:rec.phase,elapsed:rec.elapsed,steps:rec.steps};
+        if (rec.status === "done" || rec.status === "error") {
+          const msg: Msg = rec.status === "done"
+            ? {role:"assistant",text:rec.answer,progress:latest}
+            : {role:"system",text:rec.error,progress:latest};
+          setCurrent(m => [...m,msg]);
+          setGroups(g => ({...g,today:[...g.today,msg]}));
           break;
         }
-        if (rec.status === "error") {
-          setCurrent((m) => [...m, { role: "system", text: rec.error }]);
-          setGroups((g) => ({
-            ...g,
-            today: [...g.today, { role: "system", text: rec.error }],
-          }));
-          break;
-        }
+        setProgress(latest);
         await new Promise((r) => setTimeout(r, 500));
       }
     } catch (err) {
       const errText = err instanceof Error ? err.message : String(err);
-      setCurrent((m) => [...m, { role: "system", text: errText }]);
-      setGroups((g) => ({
-        ...g,
-        today: [...g.today, { role: "system", text: errText }],
-      }));
+      const msg: Msg = {role:"system",text:errText,progress:latest && {
+        ...latest,phase:"error",steps:latest.steps.map(s=>s.state==="running"?{...s,state:"incomplete"}:s)
+      }};
+      setCurrent(m => [...m,msg]);
+      setGroups(g => ({...g,today:[...g.today,msg]}));
     } finally {
+      currentJob.current = "";
+      stopRequested.current = false;
       setBusy(false);
       setStatus("");
-      setOrbState("idle");
+      setProgress(null);
     }
   };
 
@@ -350,7 +374,7 @@ function Panel() {
     <div className="panel floating">
       {view === "chat" && (
         <div className="orb-circle-top" aria-hidden="true">
-          <Orb state={orbState} black />
+          <Orb state={busy ? "listening" : orbState} black />
         </div>
       )}
       <header className="identity-row" data-tauri-drag-region>
@@ -416,7 +440,10 @@ function Panel() {
           </div>
         </div>
       )}
-      <div className="messages" ref={scrollRef}>
+      <div className="messages" ref={scrollRef} onScroll={e=>{
+        const el=e.currentTarget;
+        follow.current=el.scrollHeight-el.scrollTop-el.clientHeight<44;
+      }}>
         {down && <div className="msg system">{t("service_down", lang)}</div>}
         {state && !state.has_key && (
           <div className="msg system">{t("no_key_note", lang)}</div>
@@ -429,6 +456,7 @@ function Panel() {
             {m.date && m.date !== msgs[i - 1]?.date && (
               <div className="date-sep">{m.date}</div>
             )}
+            {m.progress && <TaskProgress data={m.progress} lang={lang} />}
             <div className={`msg ${m.role}`}>
               {m.text}
               {view === "chat" && i === lastAssistantIdx && aiReplyChips && (
@@ -443,7 +471,8 @@ function Panel() {
             </div>
           </div>
         ))}
-        {status && <div className="status">{status}</div>}
+        {view==="chat" && busy && progress &&
+          <TaskProgress data={progress} live status={status} lang={lang} />}
       </div>
       {view === "chat" && (
         <footer className="composer acrylic">
@@ -461,8 +490,8 @@ function Panel() {
               }
             }}
           />
-          <button className="send" onClick={send} disabled={busy} aria-label={t("send", lang)} title={t("send", lang)}>
-            ➜
+          <button className="send" onClick={busy ? () => void stopTask() : send} aria-label={busy ? "停止" : t("send", lang)} title={busy ? "停止当前任务" : t("send", lang)}>
+            {busy ? "■" : "➜"}
           </button>
         </footer>
       )}
@@ -490,7 +519,9 @@ function batteryText(
   b: { percent: number | null; status?: string } | null | undefined,
   lang: Lang,
 ): string {
-  if (b && typeof b.percent === "number") return `${b.percent}%`;
+  if (!b || b.status === "checking") return lang === "zh" ? "检测中" : "checking";
+  if (b.status === "unavailable") return t("battery_unavailable", lang);
+  if (typeof b.percent === "number") return `${b.percent}%`;
   if (b?.status === "connected_no_battery") return t("battery_unknown", lang);
   return t("battery_not_connected", lang);
 }
@@ -500,7 +531,6 @@ function Settings() {
   const lang: Lang = state?.language ?? "zh";
   const [keyInput, setKeyInput] = useState("");
   const [provider, setProvider] = useState("");
-  const [providerOptions, setProviderOptions] = useState<string[]>([]);
   const [keyMsg, setKeyMsg] = useState("");
   const [verifying, setVerifying] = useState(false);
   const [cands, setCands] = useState<Candidate[]>([]);
@@ -508,6 +538,8 @@ function Settings() {
   const [candCat, setCandCat] = useState("全部");
   const [modelInput, setModelInput] = useState("");
   const [ttsMsg, setTtsMsg] = useState("");
+  const [allowInput, setAllowInput] = useState("");
+  const [allowMsg, setAllowMsg] = useState("");
   const [autostart, setAutostart] = useState<boolean | null>(null);
   useEffect(() => {
     autostartStatus().then(setAutostart).catch(() => setAutostart(null));
@@ -544,10 +576,11 @@ function Settings() {
       if (r.ok && r.state) {
         setState(r.state);
         setKeyInput("");
-        setProviderOptions([]);
-        setKeyMsg("✓");
+        setKeyMsg(
+          `✓ 已切换：${r.state.provider_label} · ${r.state.model}` +
+            (r.restarting ? "，正在自动重启…" : ""),
+        );
       } else if (r.need_provider) {
-        setProviderOptions(r.options ?? []);
         setKeyMsg(t("need_provider", lang));
       } else {
         setKeyMsg(r.error ?? "✗");
@@ -693,11 +726,55 @@ function Settings() {
             </button>
           </>
         )}
+        <p className="note">{t("hard_allowlist", lang)}</p>
+        <p className="note">{t("hard_allowlist_desc", lang)}</p>
+        {(state.hard_allowlist ?? []).length === 0 ? (
+          <p className="note">{t("hard_allowlist_empty", lang)}</p>
+        ) : (
+          (state.hard_allowlist ?? []).map((entry) => (
+            <div className="row" key={entry}>
+              <span className="note">{entry}</span>
+              <button
+                onClick={() => patch({ hard_allowlist_remove: entry })}
+              >
+                {t("hard_allowlist_remove", lang)}
+              </button>
+            </div>
+          ))
+        )}
+        <div className="row">
+          <input
+            value={allowInput}
+            onChange={(e) => setAllowInput(e.target.value)}
+            placeholder={t("hard_allowlist_hint", lang)}
+            aria-label={t("hard_allowlist", lang)}
+          />
+          <button
+            onClick={async () => {
+              if (!allowInput.trim()) return;
+              try {
+                await patch({ hard_allowlist_add: allowInput.trim() });
+                setAllowInput("");
+                setAllowMsg("");
+              } catch (err) {
+                setAllowMsg(err instanceof Error ? err.message : String(err));
+              }
+            }}
+          >
+            {t("hard_allowlist_add", lang)}
+          </button>
+        </div>
+        {allowMsg && <p className="note">{allowMsg}</p>}
       </section>
 
       <section className="card">
         <h2>{t("tts", lang)}</h2>
         <p className="note">{t("tts_note", lang)}</p>
+        <p className="note">
+          {lang === "en"
+            ? "Data flow: speech recognition runs on this PC; transcribed text and takeover screenshots go to your configured model provider; online TTS sends reply text to Microsoft Edge speech service. Offline Matcha/system voices stay local."
+            : "数据去向：语音识别在本机；转写文本与接管截图发给你配置的模型服务商；联网语音合成把回复文本发给微软 Edge 语音服务，离线 Matcha/系统语音不出本机。"}
+        </p>
         <div className="seg">
           {(["edge", "matcha", "sapi"] as const).map((e) => (
             <button
@@ -784,9 +861,19 @@ function Settings() {
           />
           <select value={provider} onChange={(e) => setProvider(e.target.value)}>
             <option value="">{t("auto_detect", lang)}</option>
-            {providerOptions.map((p) => (
-              <option key={p} value={p}>
-                {p}
+            {[
+              ["gemini", "Gemini（谷歌）"],
+              ["deepseek", "DeepSeek"],
+              ["agnes-cn", "Agnes（中国站）"],
+              ["agnes-intl", "Agnes（国际站）"],
+              ["zhipu", "智谱 GLM"],
+              ["kimi", "Kimi（月之暗面）"],
+              ["qwen", "通义千问"],
+              ["openai", "OpenAI"],
+              ["anthropic", "Anthropic Claude"],
+            ].map(([id, label]) => (
+              <option key={id} value={id}>
+                {label}
               </option>
             ))}
           </select>
@@ -795,6 +882,24 @@ function Settings() {
           </button>
         </div>
         {keyMsg && <p className="note">{keyMsg}</p>}
+        <p className="note">
+          {lang === "en"
+            ? "Adapted models (verified or officially confirmed; others are not specially adapted):"
+            : "已适配模型（实测或官方确认；未列出的未做专门适配，切换可能被拒）："}
+        </p>
+        {[
+          ["智谱 GLM", "glm-4v-flash", "识图✓ 工具✓", "免费"],
+          ["Gemini（谷歌）", "gemini-3.5-flash-lite", "识图✓ 工具✓", "免费档约500次/日"],
+          ["Agnes（中国站）", "agnes-3.0-flash", "识图✓ 工具✓", "免费"],
+          ["Agnes（国际站）", "agnes-3.0-flash", "识图✓ 工具✓", "免费"],
+          ["Kimi（月之暗面）", "kimi-k2.6", "识图✓ 工具✓", "付费，新用户有代金券"],
+          ["通义千问", "qwen3.7-plus", "识图✓ 工具✓", "新用户免费额度，之后付费"],
+          ["DeepSeek", "deepseek-flash", "识图✗ 工具✓（接管看屏失效）", "付费"],
+        ].map(([prov, model, cap, price]) => (
+          <p className="note" key={`${prov}-${model}`}>
+            {prov} · {model} · {cap} · {price}
+          </p>
+        ))}
       </section>
 
       <section className="card">
@@ -875,6 +980,25 @@ function Settings() {
 
       <section className="card">
         <h2>{t("privacy", lang)}</h2>
+        <label className="switch-row">
+          <span>{t("running_apps", lang)}</span>
+          <input
+            type="checkbox"
+            checked={state.running_apps_enabled}
+            onChange={(e) => patch({ running_apps_enabled: e.target.checked })}
+          />
+        </label>
+        <p className="note">{t("running_apps_note", lang)}</p>
+        <label className="switch-row">
+          <span>{t("desktop_awareness", lang)}</span>
+          <input
+            type="checkbox"
+            disabled={!state.running_apps_enabled}
+            checked={state.running_apps_enabled && state.desktop_awareness_enabled}
+            onChange={(e) => patch({ desktop_awareness_enabled: e.target.checked })}
+          />
+        </label>
+        <p className="note">{t("desktop_awareness_note", lang)}</p>
         <label className="switch-row">
           <span>{t("record_activity", lang)}</span>
           <input
@@ -985,7 +1109,7 @@ function ApprovalWindow() {
       if (!alive) return;
       setApproval(
         pending.length > 0
-          ? { id: pending[0].id, title: pending[0].title, detail: pending[0].detail, cacheable: pending[0].cacheable }
+          ? { id: pending[0].id, title: pending[0].title, detail: pending[0].detail, cacheable: pending[0].cacheable, voice_once: pending[0].voice_once, task_scope: pending[0].task_scope }
           : null,
       );
     };
@@ -996,20 +1120,26 @@ function ApprovalWindow() {
       clearInterval(timer);
     };
   }, []);
-  const decide = async (approved: boolean, remember = false) => {
+  const decide = async (approved: boolean, remember = false, taskOnly = false) => {
     if (!approval) return;
     const id = approval.id;
     setApproval(null);
-    await api.approve(id, approved, remember).catch(() => {});
-    await hideSelf();
+    await api.approve(id, approved, remember, taskOnly).catch(() => {});
+    // The backend hides the window once the whole queue is empty.
+    // Hiding here would flash it off and on between adjacent requests.
   };
   return (
     <div className="approval-window" data-tauri-drag-region>
       {approval ? (
         <>
-          <h3>{t("approve_title", lang)}</h3>
+          <h3>{t("approve_title", lang)}{approval.voice_once && <small style={{fontSize:13, marginLeft:12, color:"#a8dccc"}}>说“允许这次”或“拒绝这次”</small>}</h3>
           <p className="approval-title">{approval.title}</p>
           <pre>{approval.detail}</pre>
+          {approval.task_scope && (
+            <div className="approval-scope">
+              {lang === "en" ? "For this task" : "仅限当前任务"} · {approval.task_scope}
+            </div>
+          )}
           <div className="approval-actions">
             <button onClick={() => decide(false)}>{t("approve_no", lang)}</button>
             {approval.cacheable && (
@@ -1017,9 +1147,14 @@ function ApprovalWindow() {
                 {t("approve_remember", lang)}
               </button>
             )}
-            <button className="primary" onClick={() => decide(true)}>
-              {t("approve_yes", lang)}
+            <button className={approval.task_scope ? "" : "primary"} onClick={() => decide(true)}>
+              {approval.task_scope ? (lang === "en" ? "Once" : "仅这次") : t("approve_yes", lang)}
             </button>
+            {approval.task_scope && (
+              <button className="primary" onClick={() => decide(true, false, true)}>
+                {lang === "en" ? "Allow for task" : "本任务允许"}
+              </button>
+            )}
           </div>
         </>
       ) : (
