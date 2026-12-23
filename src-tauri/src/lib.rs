@@ -425,13 +425,13 @@ fn approval_pending(state: State<ShellState>) -> Vec<PendingApproval> {
 }
 
 #[tauri::command]
-fn approval_decide(state: State<ShellState>, id: String, approved: bool, remember: Option<bool>) -> bool {
+fn approval_decide(state: State<ShellState>, id: String, approved: bool, remember: Option<bool>, task_only: Option<bool>) -> bool {
     state
         .approvals
         .lock()
         .unwrap()
         .as_ref()
-        .map(|a| a.decide_remember(&id, approved, remember.unwrap_or(false)))
+        .map(|a| a.decide_scoped(&id, approved, remember.unwrap_or(false),task_only.unwrap_or(false)))
         .unwrap_or(false)
 }
 
@@ -716,7 +716,7 @@ pub fn run() {
         let engine = core::voice::VoiceEngine::new(
             core::voice::resolve_model_dir(Some(&root)),
             core::voice::VoiceCallbacks {
-                on_utterance: Arc::new(|_| {}),
+                on_utterance: Arc::new(|_,_| {}),
                 on_state: Arc::new(|s: &str| println!("voice_state={s}")),
                 on_level: Arc::new(|_| {}),
                 on_error: Arc::new(|e: String| eprintln!("voice_error={e}")),
@@ -743,7 +743,7 @@ pub fn run() {
         let engine = core::voice::VoiceEngine::new(
             core::voice::resolve_model_dir(Some(&root)),
             core::voice::VoiceCallbacks {
-                on_utterance: Arc::new(|t: String| println!("utterance={t}")),
+                on_utterance: Arc::new(|t: String,_| println!("utterance={t}")),
                 on_state: Arc::new(|s: &str| println!("voice_state={s}")),
                 on_level: Arc::new(|_| {}),
                 on_error: Arc::new(|e: String| eprintln!("voice_error={e}")),
@@ -821,6 +821,18 @@ pub fn run() {
                 spawn_approval_watcher(handle.clone(), ap.clone());
             }
             *handle.state::<ShellState>().approvals.lock().unwrap() = approvals;
+            // 换模型成功自动重启（2026-12-17 用户定）：脑子保存配置后
+            // 回调这里，app.restart 干净重启自身（旧进程退、新进程起）。
+            if let Some(br) = &brain {
+                let restart_handle = handle.clone();
+                br.set_restart_hook(Arc::new(move || {
+                    restart_handle
+                        .state::<ShellState>()
+                        .exiting
+                        .store(true, Ordering::SeqCst);
+                    restart_handle.restart();
+                }));
+            }
             *handle.state::<ShellState>().brain.lock().unwrap() = brain;
             // 活动钩子（Rust 版 focus_hook）：进程内线程，单实例互斥
             // 与旧 Python 钩子同名，交接期不会双记。
