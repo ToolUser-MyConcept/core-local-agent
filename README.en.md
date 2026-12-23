@@ -17,8 +17,10 @@ its territory is this PC.
   barge-in supported. Exit with Ctrl+Alt+V / Win+` or the
   hover-revealed X.
 - **Screen takeover**: Gemini Computer Use screenshot understanding plus
-  mouse/keyboard control, blue breathing halo, pauses when you grab the
-  mouse, Esc emergency-stops.
+  mouse/keyboard control, blue breathing halo; grabbing mouse/keyboard
+  pauses (green) and resumes after 5s idle, while using them again or
+  for over 2s during the pause exits takeover and asks whether to
+  continue. Esc emergency-stops.
 - **Two permission axes**: "what it may touch" (read-only / workspace /
   unrestricted) x "when to ask" (always / only out of bounds / never),
   plus an approval cache (deletes, screenshots and takeover are never
