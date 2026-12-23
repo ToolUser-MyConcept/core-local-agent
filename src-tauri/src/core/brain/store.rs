@@ -82,7 +82,7 @@ pub fn config_defaults(repo_root: &Path) -> Map<String, Value> {
     put("voice_hotkey", json!("Ctrl+Alt+V"));
     put("asr_endpoint", json!("https://api.deepseek.com/v1/tools/asr"));
     put("context_minutes", json!(60));
-    put("max_tool_rounds", json!(6));
+    put("max_tool_rounds", json!(3));
     put("max_tokens", json!(4096));
     put("think_level", json!("off"));
     put("video_enabled", json!(false));
@@ -100,6 +100,8 @@ pub fn config_defaults(repo_root: &Path) -> Map<String, Value> {
     put("tts_engine", json!("edge"));
     put("tts_voice", json!("zh-CN-XiaoxiaoNeural"));
     put("tts_offline_voice", json!("standard"));
+    put("desktop_awareness_enabled", json!(true));
+    put("running_apps_enabled", json!(true));
     put("activity_collection_enabled", json!(true));
     put("activity_retention_days", json!(7));
     put("llm_budget_per_minute", json!(15));
@@ -815,16 +817,33 @@ pub fn boot_id() -> String {
     fmt_local(boot_epoch(), "%Y%m%d_%H%M")
 }
 
-/// 开机会话判定（2026-12-15 用户要求：每次电脑重启新开会话，
-/// 不续上次开机上下文；历史记录保留可查）。
-/// 会话文件本来就按开机时刻命名、上下文只注入本次开机文件；
-/// 这里再加一层标记文件把判定钉死：boot_session.json 记录
-/// {boot_epoch, session_id}。同一次开机内重启 Core 时算出的
-/// 开机时刻与标记差 <180 秒 → 沿用同一 session_id（不丢当前
-/// 会话，也抗系统时钟微调跨分钟边界）；电脑重启后开机时刻
-/// 必然差出上次运行时长 → 新 session_id，旧文件只进历史。
-/// 首次运行无标记时 session_id = 开机时刻，与旧命名一致。
+// Windows BootId is stable across process restarts, including rapid OS reboots.
+#[cfg(windows)]
+fn os_boot_id() -> Option<u32> {
+    #[link(name="advapi32")]
+    extern "system" {
+        fn RegGetValueW(key: isize, sub: *const u16, name: *const u16, flags: u32,
+            ty: *mut u32, data: *mut u32, len: *mut u32) -> i32;
+    }
+    let sub: Vec<u16> = r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters".encode_utf16().chain([0]).collect();
+    let name: Vec<u16> = "BootId".encode_utf16().chain([0]).collect();
+    let mut value = 0u32;
+    let mut len = 4u32;
+    let rc = unsafe { RegGetValueW(0x80000002u32 as i32 as isize, sub.as_ptr(), name.as_ptr(),
+        0x10, std::ptr::null_mut(), &mut value, &mut len) };
+    (rc == 0 && len == 4).then_some(value)
+}
+#[cfg(not(windows))]
+fn os_boot_id() -> Option<u32> { None }
+
+#[cfg(test)]
 pub fn boot_session_id_at(paths: &Paths, epoch: f64) -> String {
+    session_for_boot(paths, epoch, None)
+}
+fn session_for_boot(paths: &Paths, epoch: f64, boot: Option<u32>) -> String {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut id = format!("{}_{:010}", fmt_local(epoch, "%Y%m%d_%H%M%S"), boot.unwrap_or_default());
     let marker = paths.agent_dir.join("boot_session.json");
     if let Ok(text) = std::fs::read_to_string(&marker) {
         if let Ok(v) = serde_json::from_str::<Value>(&text) {
@@ -835,23 +854,28 @@ pub fn boot_session_id_at(paths: &Paths, epoch: f64) -> String {
                 .unwrap_or("")
                 .to_string();
             if let Some(se) = stored_epoch {
-                if !stored_id.is_empty() && (epoch - se).abs() < 180.0 {
-                    return stored_id;
+                let old = v["boot_id"].as_u64();
+                let same = match (old, boot) {
+                    (Some(a), Some(b)) => a == u64::from(b),
+                    _ => (epoch - se).abs() < 3.0,
+                };
+                if same && !stored_id.is_empty() {
+                    if old.is_some() || boot.is_none() { return stored_id; }
+                    id = stored_id; // adopt pre-upgrade session only on this boot
                 }
             }
         }
     }
-    let id = fmt_local(epoch, "%Y%m%d_%H%M");
     let _ = std::fs::create_dir_all(&paths.agent_dir);
     let _ = std::fs::write(
         &marker,
-        json!({"boot_epoch": epoch, "session_id": id}).to_string(),
+        json!({"boot_epoch": epoch, "session_id": id, "boot_id": boot}).to_string(),
     );
     id
 }
 
 pub fn boot_session_id(paths: &Paths) -> String {
-    boot_session_id_at(paths, boot_epoch())
+    session_for_boot(paths, boot_epoch(), os_boot_id())
 }
 
 fn sessions_dir(paths: &Paths) -> PathBuf {
@@ -876,9 +900,22 @@ fn migrate_legacy(paths: &Paths) {
 }
 
 pub fn session_append_turn(paths: &Paths, q: &str, a: &str) {
+    append_with_progress(paths, q, a, "")
+}
+
+pub fn append_with_progress(paths: &Paths, q: &str, a: &str, progress: &str) {
+    append_task(paths,q,a,progress,None)
+}
+
+pub fn last_output(paths:&Paths)->Option<String>{
+    let records=read_session(&current_session_path(paths));
+    records.iter().rev().take(8).find_map(|v| v["last_output"].as_str().map(String::from))
+}
+
+pub fn append_task(paths:&Paths,q:&str,a:&str,progress:&str,output:Option<&str>){
     migrate_legacy(paths);
     let _ = std::fs::create_dir_all(sessions_dir(paths));
-    let rec = json!({"ts": now_str(), "q": q, "a": a});
+    let rec = json!({"ts": now_str(), "q": q, "a": a, "progress": truncate_chars(progress, 1400),"last_output":output.map(policy::redact)});
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -898,6 +935,26 @@ fn read_session(path: &Path) -> Vec<Value> {
         }
     }
     out
+}
+
+// Keep UI history separate from the model's bounded execution trace.
+pub fn agent_messages(paths: &Paths) -> Vec<Value> {
+    let records = read_session(&current_session_path(paths));
+    let mut turns = Vec::new();
+    let mut remaining = 24000usize;
+    for rec in records.iter().rev().take(40) {
+        let q = truncate_chars(rec["q"].as_str().unwrap_or(""), 6000);
+        let mut a = truncate_chars(rec["a"].as_str().unwrap_or(""), 4000);
+        if let Some(p) = rec["progress"].as_str().filter(|s| !s.is_empty()) {
+            a.push_str("\n[本次开机执行记录，仅作参考] ");
+            a.push_str(&truncate_chars(p, 1400));
+        }
+        let cost = q.chars().count() + a.chars().count();
+        if cost > remaining { break; }
+        remaining -= cost;
+        turns.push([json!({"role":"user","content":q}),json!({"role":"assistant","content":a})]);
+    }
+    turns.into_iter().rev().flatten().collect()
 }
 
 pub fn session_current_messages(paths: &Paths) -> Vec<Value> {
@@ -1014,7 +1071,7 @@ pub fn session_label(paths: &Paths, sid: &str) -> String {
     if sid == "legacy" {
         return "更早的历史".into();
     }
-    chrono::NaiveDateTime::parse_from_str(sid, "%Y%m%d_%H%M")
+    chrono::NaiveDateTime::parse_from_str(sid.get(..13).unwrap_or(sid), "%Y%m%d_%H%M")
         .map(|dt| dt.format("%m月%d日 %H:%M 开机").to_string())
         .unwrap_or_else(|_| sid.to_string())
 }
@@ -1414,7 +1471,7 @@ pub fn activity_digest(paths: &Paths, cfg: &Map<String, Value>, days: f64) -> St
     if !collection_enabled(paths, Some(cfg)) {
         return "（活动采集已暂停）".into();
     }
-    let since = now_ts() - days * 86400.0;
+    let since = (now_ts() - days * 86400.0).max(if days<1.0 {boot_epoch()} else {0.0});
     let (rows, _) = read_focus(paths, since);
     let lines = agg_focus(&rows);
     if lines.is_empty() {
@@ -1431,7 +1488,7 @@ pub fn latest_activity(paths: &Paths, cfg: &Map<String, Value>) -> String {
     }
     let (rows, _) = read_focus(paths, now_ts() - 86400.0);
     // 感知栏报用户在用的应用，不报 Core 自己抢焦点的窗口
-    match rows.iter().rev().find(|r| r.proc != "core.exe") {
+    match rows.iter().rev().find(|r| r.proc != "core.exe" && r.t>=boot_epoch()) {
         Some(r) => {
             let title = truncate_chars(&r.title.replace('\n', " "), 48);
             let text = if title.trim().is_empty() {
@@ -1448,10 +1505,17 @@ pub fn latest_activity(paths: &Paths, cfg: &Map<String, Value>) -> String {
 }
 
 /// 增量活动上下文；返回 (文本, 待提交游标)。模型成功后 commit_cursor。
-pub fn build_context(
+pub fn build_context(paths:&Paths,cfg:&Map<String,Value>,minutes:i64)->(String,f64) {
+    context_since(paths,cfg,minutes,0.0)
+}
+pub fn boot_context(paths:&Paths,cfg:&Map<String,Value>,minutes:i64)->(String,f64) {
+    context_since(paths,cfg,minutes,boot_epoch())
+}
+fn context_since(
     paths: &Paths,
     cfg: &Map<String, Value>,
     minutes: i64,
+    floor:f64,
 ) -> (String, f64) {
     if !collection_enabled(paths, Some(cfg)) {
         return (
@@ -1460,7 +1524,7 @@ pub fn build_context(
         );
     }
     let now = now_ts();
-    let since_ep = now - minutes as f64 * 60.0;
+    let since_ep = (now - minutes as f64 * 60.0).max(floor);
     let day_start = {
         let today = chrono::Local::now().date_naive();
         today
@@ -1534,7 +1598,7 @@ pub fn build_context(
     }
     let rec: Vec<RecentRow> = read_recent(paths)
         .into_iter()
-        .filter(|r| r.t >= day_start)
+        .filter(|r| r.t >= day_start.max(floor))
         .collect();
     let new_rec: Vec<&RecentRow> = rec.iter().filter(|r| r.t > last_ep).collect();
     out.push(format!(
@@ -1555,7 +1619,7 @@ pub fn build_context(
     }
     let cx: Vec<CodexRow> = read_codex(paths)
         .into_iter()
-        .filter(|r| r.t >= day_start)
+        .filter(|r| r.t >= day_start.max(floor))
         .collect();
     let new_cx: Vec<&CodexRow> = cx.iter().filter(|r| r.t > last_ep).collect();
     out.push(format!(
@@ -1582,8 +1646,8 @@ pub fn build_context(
     let ps = read_ps_history();
     let has_t = ps.iter().any(|(t, _)| *t > 0.0);
     let new_ps: Vec<&(f64, String)> = if has_t {
-        ps.iter().filter(|(t, _)| *t > last_ep).collect()
-    } else if last_ep == 0.0 {
+        ps.iter().filter(|(t, _)| *t > last_ep.max(floor)).collect()
+    } else if last_ep == 0.0 && floor==0.0 {
         ps.iter().rev().take(8).collect::<Vec<_>>().into_iter().rev().collect()
     } else {
         Vec::new()
@@ -1754,8 +1818,8 @@ mod tests {
         let p = tmp_paths("bootsess");
         let boot1 = now_ts() - 3600.0;
         let id1 = boot_session_id_at(&p, boot1);
-        assert_eq!(boot_session_id_at(&p, boot1 + 30.0), id1);
-        assert_eq!(boot_session_id_at(&p, boot1 - 120.0), id1);
+        assert_eq!(boot_session_id_at(&p, boot1 + 0.3), id1);
+        assert_eq!(boot_session_id_at(&p, boot1 - 0.2), id1);
         // 本次开机聊一轮，写入 id1 会话文件
         let dir = sessions_dir(&p);
         std::fs::create_dir_all(&dir).unwrap();
@@ -1777,7 +1841,7 @@ mod tests {
             .collect();
         assert!(all.iter().any(|c| c == "上次开机的问题"));
         // 同一次开机内再重启 Core：仍沿用 id2
-        assert_eq!(boot_session_id_at(&p, now_ts() + 10.0), id2);
+        assert_eq!(boot_session_id_at(&p, now_ts() + 0.1), id2);
     }
     #[test]
     fn agg_focus_by_day_segments() {
@@ -1793,4 +1857,17 @@ mod tests {
         assert_eq!(text.matches("#### ").count(), 7, "{text}");
         assert!(text.contains("chrome.exe"), "{text}");
     }
+}
+
+#[test]
+fn fast_reboot_and_same_process_restart() {
+    let dir = std::env::temp_dir().join(format!("core-boot-test-{}",std::process::id()));
+    let p = Paths::new(dir.clone(),dir.clone());
+    let t = now_ts();
+    let first = session_for_boot(&p,t,Some(100));
+    assert_eq!(first,session_for_boot(&p,t+300.,Some(100)));
+    assert_ne!(first,session_for_boot(&p,t+1.,Some(101)));
+    append_with_progress(&p,"目标","回答","read_file ok");
+    assert!(agent_messages(&p).last().unwrap()["content"].as_str().unwrap().contains("read_file ok"));
+    assert!(!session_current_messages(&p).last().unwrap()["content"].as_str().unwrap().contains("read_file ok"));
 }

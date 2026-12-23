@@ -56,7 +56,9 @@ impl LlmError {
         match self.status {
             Some(408) | None => "网络不太顺，稍后再试。".into(),
             Some(401 | 403) => "API key 或权限有问题，去设置里检查一下。".into(),
-            Some(400) => "请求被模型拒绝了，换个说法再试。".into(),
+            Some(400) => {
+                "请求没被模型服务接受，是我这边的格式问题，已记录原因，稍后再试。".into()
+            }
             Some(code) => format!("模型服务出错（HTTP {code}），稍后再试。"),
         }
     }
@@ -136,7 +138,9 @@ fn env_proxy() -> Option<String> {
 #[cfg(windows)]
 fn registry_proxy() -> Option<String> {
     // 只读 Internet Settings 的 ProxyEnable/ProxyServer（与 Python apiswitch 同口径）
+    use std::os::windows::process::CommandExt as _;
     let out = std::process::Command::new("reg.exe")
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
         .args([
             "query",
             r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
@@ -150,6 +154,7 @@ fn registry_proxy() -> Option<String> {
         return None;
     }
     let out = std::process::Command::new("reg.exe")
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
         .args([
             "query",
             r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
@@ -624,10 +629,32 @@ impl Llm {
         };
         let mut attempt: u32 = 0;
         let mut rate_retries: u32 = 0;
+        let mut waited = 0.0;
+        // Sleep before dispatch. No tool call or message is replayed.
+
         loop {
+            if super::super::stopped() {
+                return Err(LlmError {message:"已停止。".into(),status:None,detail:String::new(),
+                    retryable:false,kind:"cancelled".into(),retry_after:None,next_retry_at:None});
+            }
             let (allowed, reason, snap) =
                 store::budget_check_and_record(paths, cfg, purpose);
             if !allowed {
+                if purpose=="user" && !emitted.get() && (reason=="minute_budget"
+                    || (reason=="cooldown" && snap["cooldown_kind"]=="minute_budget")) {
+                    if let Some(at)=snap["next_retry_at"].as_f64() {
+                        let delay=(at-store::now_ts()).max(0.)+0.15;
+                        if delay<=61. && waited+delay<=125. {
+                            waited+=delay;
+                            on_retry(0,delay);
+                            let until=Instant::now()+Duration::from_secs_f64(delay);
+                            while Instant::now()<until && !super::super::stopped(){
+                                std::thread::sleep(until.saturating_duration_since(Instant::now()).min(Duration::from_millis(100)));
+                            }
+                            continue;
+                        }
+                    }
+                }
                 return Err(LlmError {
                     message: "本地请求预算熔断".into(),
                     status: Some(429),
@@ -707,7 +734,10 @@ impl Llm {
                         attempt += 1;
                     }
                     on_retry(attempt, delay);
-                    std::thread::sleep(Duration::from_secs_f64(delay));
+                    let until=Instant::now()+Duration::from_secs_f64(delay);
+                    while Instant::now()<until && !super::super::stopped(){
+                        std::thread::sleep(until.saturating_duration_since(Instant::now()).min(Duration::from_millis(100)));
+                    }
                 }
             }
         }
@@ -782,6 +812,38 @@ impl Llm {
         })
     }
 
+    /// 部分模型对 max_tokens 有硬上限，超了整请求 400
+    /// （2026-12-17 实证：glm-4v-flash 限 [1,1024]，默认 4096
+    /// 被智谱拒，语音/聊天全断）。按模型钳制，不改用户配置。
+    fn effective_max_tokens(&self) -> i64 {
+        let m = self.model.to_lowercase();
+        if self.provider == "deepseek" || self.base.contains("api.deepseek.com") {
+            // 官方：max_tokens 取值 [1, 384K]，思考 token 计入其中；
+            // 思考开时默认 64K。配置默认 4096 会让思考把额度吃光、
+            // 正文为空，思考开时抬到至少 8192。
+            let floor = if matches!(self.think.as_str(), "off" | "") {
+                1
+            } else {
+                8192
+            };
+            return self.max_tokens.clamp(floor, 384_000);
+        }
+        if self.base.contains("moonshot.cn") || self.base.contains("moonshot.ai") {
+            // Kimi k2.6 官方：max_tokens 默认 32768，思考开时建议
+            // >=16000（思考 token 计入额度，太小正文为空）。
+            let floor = if matches!(self.think.as_str(), "off" | "") { 1 } else { 16000 };
+            return self.max_tokens.clamp(floor, 98_304);
+        }
+        if self.base.contains("dashscope.aliyuncs.com") {
+            // 千问 qwen3.7-plus 官方示例 max_tokens=65536；思考
+            // 默认开，思考开时抬到至少 8192 防正文被思考吃光。
+            let floor = if matches!(self.think.as_str(), "off" | "") { 1 } else { 8192 };
+            return self.max_tokens.clamp(floor, 65_536);
+        }
+        let cap = if m.starts_with("glm-4v") { 1024 } else { i64::MAX };
+        self.max_tokens.clamp(1, cap)
+    }
+
     fn openai_payload(
         &self,
         system: &str,
@@ -793,13 +855,45 @@ impl Llm {
         let mut payload = json!({
             "model": self.model,
             "messages": msgs,
-            "max_tokens": self.max_tokens,
+            "max_tokens": self.effective_max_tokens(),
         });
-        if self.provider == "deepseek" {
+        if self.provider == "deepseek" || self.base.contains("api.deepseek.com") {
+            // 官方：thinking 默认开，{type: enabled|disabled} 控制；
+            // reasoning_effort 只认 low/high/max（none=关思考）。
+            // Core 档位 off/low/medium/high 映射过去，不直发 medium。
+            let effort = match self.think.as_str() {
+                "off" | "" => None,
+                "minimal" | "low" => Some("low"),
+                "high" => Some("max"),
+                _ => Some("high"), // medium / on
+            };
             payload["thinking"] = json!({
-                "type": if matches!(self.think.as_str(), "off" | "") { "disabled" } else { "enabled" }
+                "type": if effort.is_none() { "disabled" } else { "enabled" }
             });
-        } else if !matches!(self.think.as_str(), "off" | "" | "on") {
+            if let Some(e) = effort {
+                payload["reasoning_effort"] = json!(e);
+            }
+        } else if self.base.contains("moonshot.cn") || self.base.contains("moonshot.ai") {
+            // Kimi k2.6 官方：thinking{type:enabled|disabled}，
+            // 不认 reasoning_effort；采样参数固定，不发 temperature。
+            let on = !matches!(self.think.as_str(), "off" | "");
+            payload["thinking"] = json!({"type": if on { "enabled" } else { "disabled" }});
+        } else if self.base.contains("dashscope.aliyuncs.com") {
+            // 千问官方：enable_thinking 顶层布尔（默认开，须显式
+            // 设置）+ thinking_budget 限思考长度；不发 reasoning_effort。
+            let on = !matches!(self.think.as_str(), "off" | "");
+            payload["enable_thinking"] = json!(on);
+            if on {
+                let budget = match self.think.as_str() {
+                    "minimal" | "low" => 2048,
+                    "high" => 32768,
+                    _ => 8192,
+                };
+                payload["thinking_budget"] = json!(budget);
+            }
+        } else if !matches!(self.think.as_str(), "off" | "" | "on")
+            && !self.base.contains("bigmodel.cn")
+        {
             payload["reasoning_effort"] = json!(self.think);
         }
         if let Some(tools) = tools {
@@ -822,6 +916,35 @@ impl Llm {
         payload
     }
 
+    /// Gemini OpenAI 兼容端点要求回放的 functionCall 带
+    /// extra_content.google.thought_signature，缺失直接 400
+    /// （2026-12-16 实证：语音流式重建 assistant 时丢了它，
+    /// 工具链第一步后全断，用户听到「模型拒绝」）。
+    /// 优先保留服务端给的真签名；没有时填官方文档的占位签名
+    /// skip_thought_signature_validator，避免整轮报废。
+    fn ensure_thought_signature(&self, assistant: &mut Value) {
+        if !self.base.contains("generativelanguage") {
+            return;
+        }
+        if let Some(tcs) = assistant
+            .get_mut("tool_calls")
+            .and_then(|v| v.as_array_mut())
+        {
+            for tc in tcs.iter_mut() {
+                let has = tc
+                    .pointer("/extra_content/google/thought_signature")
+                    .and_then(|v| v.as_str())
+                    .map(|s| !s.is_empty())
+                    .unwrap_or(false);
+                if !has {
+                    tc["extra_content"] = json!({
+                        "google": {"thought_signature": "skip_thought_signature_validator"}
+                    });
+                }
+            }
+        }
+    }
+
     fn openai(
         &self,
         system: &str,
@@ -838,13 +961,14 @@ impl Llm {
             &headers,
             &payload,
         )?;
-        let m = data
+        let mut m = data
             .get("choices")
             .and_then(|v| v.as_array())
             .and_then(|a| a.first())
             .and_then(|c| c.get("message"))
             .cloned()
             .unwrap_or_else(|| json!({}));
+        self.ensure_thought_signature(&mut m);
         let text = m["content"].as_str().unwrap_or("").to_string();
         let mut calls = Vec::new();
         if let Some(tcs) = m.get("tool_calls").and_then(|v| v.as_array()) {
@@ -921,9 +1045,15 @@ impl Llm {
             return Err(err_from_status(status, &headers, &raw));
         }
         let mut text = String::new();
-        // index -> (id, name, arguments)
-        let mut calls_acc: std::collections::BTreeMap<usize, (String, String, String)> =
-            std::collections::BTreeMap::new();
+        // DeepSeek 思考模式：delta.reasoning_content 先于正文到达，
+        // 带 tools 的后续请求必须原样回放，丢了直接 400。
+        let mut reasoning = String::new();
+        // index -> (id, name, arguments, extra_content)
+        // extra_content 含 Gemini thought_signature，回放时必须原样带回
+        let mut calls_acc: std::collections::BTreeMap<
+            usize,
+            (String, String, String, Option<Value>),
+        > = std::collections::BTreeMap::new();
         let reader = BufReader::new(resp.into_reader());
         for line in reader.lines() {
             let line = line.map_err(|e| LlmError {
@@ -974,6 +1104,9 @@ impl Llm {
                     .collect(),
                 _ => String::new(),
             };
+            if let Some(r) = delta["reasoning_content"].as_str() {
+                reasoning.push_str(r);
+            }
             if !piece.is_empty() {
                 text.push_str(&piece);
                 on_text(&piece);
@@ -995,27 +1128,40 @@ impl Llm {
                     if let Some(args) = tc["function"]["arguments"].as_str() {
                         entry.2.push_str(args);
                     }
+                    if let Some(extra) = tc.get("extra_content") {
+                        if !extra.is_null() {
+                            entry.3 = Some(extra.clone());
+                        }
+                    }
                 }
             }
         }
         let mut calls = Vec::new();
         let mut assistant_calls = Vec::new();
-        for (_, (id, name, args)) in calls_acc {
+        for (_, (id, name, args, extra)) in calls_acc {
             if name.is_empty() {
                 continue;
             }
             let input = serde_json::from_str::<Value>(&args).unwrap_or_else(|_| json!({}));
-            assistant_calls.push(json!({
+            let mut ac = json!({
                 "id": id,
                 "type": "function",
                 "function": {"name": name, "arguments": args},
-            }));
+            });
+            if let Some(extra) = extra {
+                ac["extra_content"] = extra;
+            }
+            assistant_calls.push(ac);
             calls.push(ToolCall { id, name, input });
         }
         let mut assistant = json!({"role": "assistant", "content": text});
+        if !reasoning.is_empty() {
+            assistant["reasoning_content"] = json!(reasoning);
+        }
         if !assistant_calls.is_empty() {
             assistant["tool_calls"] = Value::Array(assistant_calls);
         }
+        self.ensure_thought_signature(&mut assistant);
         Ok(LlmReply {
             text,
             calls,
@@ -1062,15 +1208,16 @@ pub struct Provider {
 pub const PROVIDERS: &[Provider] = &[
     Provider { id: "gemini", label: "Gemini（谷歌）", provider: "compatible", base_url: "https://generativelanguage.googleapis.com/v1beta/openai", model: "gemini-3.5-flash-lite" },
     Provider { id: "deepseek", label: "DeepSeek", provider: "deepseek", base_url: "https://api.deepseek.com", model: "deepseek-flash" },
-    Provider { id: "agnes", label: "Agnes", provider: "compatible", base_url: "https://apihub.agnes-ai.com/v1", model: "agnes-2.5-flash" },
-    Provider { id: "zhipu", label: "智谱 GLM", provider: "compatible", base_url: "https://open.bigmodel.cn/api/paas/v4", model: "glm-4-flash" },
-    Provider { id: "kimi", label: "Kimi（月之暗面）", provider: "compatible", base_url: "https://api.moonshot.cn/v1", model: "kimi-k2-turbo-preview" },
-    Provider { id: "qwen", label: "通义千问", provider: "compatible", base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1", model: "qwen-plus" },
+    Provider { id: "agnes-cn", label: "Agnes（中国站）", provider: "compatible", base_url: "https://api.agnes-ai.cn/v1", model: "agnes-3.0-flash" },
+    Provider { id: "agnes-intl", label: "Agnes（国际站）", provider: "compatible", base_url: "https://apihub.agnes-ai.com/v1", model: "agnes-3.0-flash" },
+    Provider { id: "zhipu", label: "智谱 GLM", provider: "compatible", base_url: "https://open.bigmodel.cn/api/paas/v4", model: "glm-4v-flash" },
+    Provider { id: "kimi", label: "Kimi（月之暗面）", provider: "compatible", base_url: "https://api.moonshot.cn/v1", model: "kimi-k2.6" },
+    Provider { id: "qwen", label: "通义千问", provider: "compatible", base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1", model: "qwen3.7-plus" },
     Provider { id: "openai", label: "OpenAI", provider: "openai", base_url: "https://api.openai.com/v1", model: "gpt-4o-mini" },
     Provider { id: "anthropic", label: "Anthropic Claude", provider: "anthropic", base_url: "https://api.anthropic.com", model: "claude-sonnet-4-5" },
 ];
 
-const AMBIGUOUS: [&str; 5] = ["deepseek", "agnes", "kimi", "qwen", "openai"];
+const AMBIGUOUS: [&str; 6] = ["deepseek", "agnes-cn", "agnes-intl", "kimi", "qwen", "openai"];
 
 pub fn provider_by_id(id: &str) -> Option<&'static Provider> {
     PROVIDERS.iter().find(|p| p.id == id)
@@ -1123,6 +1270,23 @@ pub fn current_label(cfg: &Map<String, Value>) -> (String, String) {
 fn pick_model(ids: &[String], preferred: &str) -> String {
     if ids.iter().any(|i| i == preferred) {
         return preferred.to_string();
+    }
+    // 首选不在列表时的同族回退（都须识图+工具，官方确认）：
+    // Kimi 别被通用打分选成贵的 k3，千问别选纯文本旧 plus。
+    const FALLBACKS: [&str; 6] = [
+        "kimi-k2.6", "kimi-k2.7-code", "qwen3.7-plus", "qwen3.7-flash",
+        "qwen3-vl-plus", "glm-4v-flash",
+    ];
+    if let Some(v) = FALLBACKS.iter().find(|f| ids.iter().any(|i| i == *f)) {
+        return v.to_string();
+    }
+    // 接管要识图：首选不在列表时优先同族视觉 flash（如 glm-4v-flash），
+    // 不要被通用打分选成纯文本 air/pro。
+    if let Some(v) = ids.iter().find(|i| {
+        let low = i.to_lowercase();
+        low.contains("-4v-") || low.contains("vision")
+    }) {
+        return v.clone();
     }
     const SKIP: [&str; 10] = [
         "image", "video", "audio", "embed", "tts", "whisper", "dall", "sora",
@@ -1206,7 +1370,54 @@ pub fn verify_key(provider_id: &str, key: &str) -> (bool, String, String) {
                         .collect()
                 })
                 .unwrap_or_default();
-            return (true, pick_model(&ids, p.model), String::new());
+            let model = pick_model(&ids, p.model);
+            // DeepSeek/Kimi/千问/Agnes 切换冒烟：/models 通不代表对话通
+            // （余额不足 402、模型无权限、两站 key 混用都只在对话时爆）。
+            // 关思考发 1 token 最小对话，通了才允许切换，免得切完全断。
+            if matches!(provider_id, "deepseek" | "kimi" | "qwen" | "agnes-cn" | "agnes-intl") {
+                // 各家关思考字段不同：DeepSeek/Kimi 用 thinking 对象，
+                // 千问用 enable_thinking 布尔，Agnes 不发思考字段。
+                let mut smoke = json!({
+                    "model": model, "max_tokens": 1,
+                    "messages": [{"role": "user", "content": "hi"}]
+                });
+                if provider_id == "qwen" {
+                    smoke["enable_thinking"] = json!(false);
+                } else if matches!(provider_id, "deepseek" | "kimi") {
+                    smoke["thinking"] = json!({"type": "disabled"});
+                }
+                match switch_request(
+                    "POST",
+                    &format!("{base}/chat/completions"),
+                    key,
+                    provider_id,
+                    Some(&smoke),
+                ) {
+                    Ok((s, _)) if s < 400 => {}
+                    Ok((402, _)) => {
+                        return (
+                            false,
+                            String::new(),
+                            format!("{} 余额不足，先充值再切换，配置没有改动。", p.label),
+                        );
+                    }
+                    Ok((s, _)) => {
+                        return (
+                            false,
+                            String::new(),
+                            format!("{} 对话冒烟失败（HTTP {s}），配置没有改动。", p.label),
+                        );
+                    }
+                    Err(_) => {
+                        return (
+                            false,
+                            String::new(),
+                            format!("连不上 {}（网络或代理问题），配置没有改动。", p.label),
+                        );
+                    }
+                }
+            }
+            return (true, model, String::new());
         }
         Ok((status, _)) if matches!(status, 400 | 401 | 403) => {
             return (
@@ -1327,17 +1538,36 @@ mod tests {
         assert!(detect_key("sk-ambiguous").0.is_none());
     }
 
+    // TCP can split the headers and body. Closing with unread request data can
+    // reset the connection on Windows even after write_all has succeeded.
+    fn read_mock_request(stream: &TcpStream) -> (String, Value) {
+        stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut headers = String::new();
+        loop {
+            let before = headers.len();
+            assert!(reader.read_line(&mut headers).unwrap() > 0);
+            if &headers[before..] == "\r\n" { break; }
+        }
+        let len = headers.lines().filter_map(|line| line.split_once(':'))
+            .find(|(k,_)| k.eq_ignore_ascii_case("content-length"))
+            .expect("expected Content-Length").1.trim().parse::<usize>().unwrap();
+        assert!(len <= 1_048_576);
+        let mut body = vec![0;len];
+        reader.read_exact(&mut body).unwrap();
+        (headers, serde_json::from_slice(&body).unwrap())
+    }
+
     #[test]
     fn mock_openai_roundtrip_with_tool_call() {
         // 本地 mock 模型端点：不烧真额度，验请求/工具调用解析
-        use std::io::{Read, Write};
+        use std::io::Write;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            let mut buf = [0u8; 65536];
-            let n = stream.read(&mut buf).unwrap();
-            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let (req,payload) = read_mock_request(&stream);
+            assert_eq!(payload["tools"][0]["function"]["name"],"read_memory");
             assert!(req.contains("/chat/completions"));
             assert!(req.contains("Bearer test-key"));
             let body = json!({
@@ -1387,17 +1617,17 @@ mod tests {
 
     #[test]
     fn openai_stream_sse_text_and_tool_calls() {
-        use std::io::{Read as _, Write as _};
+        use std::io::Write as _;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            let mut buf = [0u8; 8192];
-            let _ = stream.read(&mut buf);
+            let (_,payload) = read_mock_request(&stream);
+            assert_eq!(payload["stream"],true);
             let chunks = [
                 json!({"choices":[{"delta":{"content":"你好，"}}]}),
                 json!({"choices":[{"delta":{"content":"世界。"}}]}),
-                json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"read_memory","arguments":"{\"path\":"}}]}}]}),
+                json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","extra_content":{"google":{"thought_signature":"sig-abc"}},"function":{"name":"read_memory","arguments":"{\"path\":"}}]}}]}),
                 json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"MEMORY.md\"}"}}]}}]}),
             ];
             let mut body = String::new();
@@ -1433,6 +1663,165 @@ mod tests {
         assert_eq!(reply.calls.len(), 1);
         assert_eq!(reply.calls[0].name, "read_memory");
         assert_eq!(reply.calls[0].input["path"], "MEMORY.md");
+        // Gemini thought_signature 必须原样保留在回放的 assistant 里
+        assert_eq!(
+            reply.assistant.pointer(
+                "/tool_calls/0/extra_content/google/thought_signature"
+            ),
+            Some(&json!("sig-abc"))
+        );
+    }
+
+    #[test]
+    fn glm4v_max_tokens_clamped() {
+        let llm = Llm {
+            provider: "compatible".into(),
+            key: "test".into(),
+            model: "glm-4v-flash".into(),
+            base: "https://open.bigmodel.cn/api/paas/v4".into(),
+            max_tokens: 4096,
+            think: "low".into(),
+            anthropic: false,
+        };
+        let payload = llm.openai_payload("sys", &[json!({"role":"user","content":"hi"})], None);
+        assert_eq!(payload["max_tokens"], json!(1024));
+        assert!(payload.get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn agnes_presets_split_cn_intl() {
+        // 两站 key 不互通，预设必须拆开；2.5 已退役统一 3.0
+        let cn = provider_by_id("agnes-cn").unwrap();
+        assert_eq!(cn.base_url, "https://api.agnes-ai.cn/v1");
+        assert_eq!(cn.model, "agnes-3.0-flash");
+        let intl = provider_by_id("agnes-intl").unwrap();
+        assert_eq!(intl.base_url, "https://apihub.agnes-ai.com/v1");
+        assert_eq!(intl.model, "agnes-3.0-flash");
+        assert!(provider_by_id("agnes").is_none());
+        // sk- key 无法区分站点，候选须含两个 Agnes
+        let (_, cand) = detect_key("sk-test");
+        assert!(cand.iter().any(|c| c == "agnes-cn"));
+        assert!(cand.iter().any(|c| c == "agnes-intl"));
+    }
+
+    #[test]
+    fn deepseek_payload_adaptation() {
+        let mk = |think: &str, max_tokens: i64| Llm {
+            provider: "deepseek".into(),
+            key: "test".into(),
+            model: "deepseek-flash".into(),
+            base: "https://api.deepseek.com".into(),
+            max_tokens,
+            think: think.into(),
+            anthropic: false,
+        };
+        let msgs = [json!({"role": "user", "content": "hi"})];
+        // 思考开：thinking enabled + 档位映射 + max_tokens 抬到 8192
+        let p = mk("medium", 4096).openai_payload("sys", &msgs, None);
+        assert_eq!(p["thinking"]["type"], "enabled");
+        assert_eq!(p["reasoning_effort"], "high");
+        assert_eq!(p["max_tokens"], json!(8192));
+        assert_eq!(mk("low", 4096).openai_payload("sys", &msgs, None)["reasoning_effort"], "low");
+        assert_eq!(mk("high", 4096).openai_payload("sys", &msgs, None)["reasoning_effort"], "max");
+        // 思考关：disabled 且不发 reasoning_effort，max_tokens 不抬
+        let p = mk("off", 4096).openai_payload("sys", &msgs, None);
+        assert_eq!(p["thinking"]["type"], "disabled");
+        assert!(p.get("reasoning_effort").is_none());
+        assert_eq!(p["max_tokens"], json!(4096));
+        // 上限钳制 384K
+        assert_eq!(
+            mk("off", 999_999).openai_payload("sys", &msgs, None)["max_tokens"],
+            json!(384_000)
+        );
+        // 选模型：官方列表里优先 deepseek-flash，不选 pro
+        let ids = vec!["deepseek-v4-pro".to_string(), "deepseek-flash".to_string()];
+        assert_eq!(pick_model(&ids, "deepseek-flash"), "deepseek-flash");
+        // sk- key 识别为多义，候选含 deepseek（前端下拉选）
+        let (detected, options) = detect_key("sk-example");
+        assert!(detected.is_none());
+        assert!(options.iter().any(|o| o == "deepseek"));
+    }
+
+    #[test]
+    fn kimi_qwen_payload_adaptation() {
+        let msgs = [json!({"role": "user", "content": "hi"})];
+        let kimi = |think: &str| Llm {
+            provider: "compatible".into(), key: "test".into(),
+            model: "kimi-k2.6".into(), base: "https://api.moonshot.cn/v1".into(),
+            max_tokens: 4096, think: think.into(), anthropic: false,
+        };
+        let p = kimi("medium").openai_payload("sys", &msgs, None);
+        assert_eq!(p["thinking"]["type"], "enabled");
+        assert!(p.get("reasoning_effort").is_none());
+        assert_eq!(p["max_tokens"], json!(16000));
+        let p = kimi("off").openai_payload("sys", &msgs, None);
+        assert_eq!(p["thinking"]["type"], "disabled");
+        assert_eq!(p["max_tokens"], json!(4096));
+
+        let qwen = |think: &str| Llm {
+            provider: "compatible".into(), key: "test".into(),
+            model: "qwen3.7-plus".into(),
+            base: "https://dashscope.aliyuncs.com/compatible-mode/v1".into(),
+            max_tokens: 4096, think: think.into(), anthropic: false,
+        };
+        let p = qwen("low").openai_payload("sys", &msgs, None);
+        assert_eq!(p["enable_thinking"], json!(true));
+        assert_eq!(p["thinking_budget"], json!(2048));
+        assert!(p.get("reasoning_effort").is_none());
+        assert_eq!(p["max_tokens"], json!(8192));
+        let p = qwen("off").openai_payload("sys", &msgs, None);
+        assert_eq!(p["enable_thinking"], json!(false));
+        assert!(p.get("thinking_budget").is_none());
+
+        // 首选不在列表：回退同族识图模型，不选贵的 k3/旧 plus
+        let ids = vec!["kimi-k3".to_string(), "kimi-k2.6".to_string()];
+        assert_eq!(pick_model(&ids, "kimi-k2.6"), "kimi-k2.6");
+        let ids = vec!["qwen-plus".to_string(), "qwen3.7-flash".to_string()];
+        assert_eq!(pick_model(&ids, "qwen3.7-plus"), "qwen3.7-flash");
+        // sk- key 多义候选含 kimi/qwen
+        let (_, options) = detect_key("sk-example");
+        assert!(options.iter().any(|o| o == "kimi"));
+        assert!(options.iter().any(|o| o == "qwen"));
+    }
+
+    #[test]
+    fn gemini_missing_thought_signature_gets_dummy() {
+        let llm = Llm {
+            provider: "compatible".into(),
+            key: "test".into(),
+            model: "gemini-3.5-flash-lite".into(),
+            base: "https://generativelanguage.googleapis.com/v1beta/openai".into(),
+            max_tokens: 128,
+            think: "off".into(),
+            anthropic: false,
+        };
+        let mut assistant = json!({
+            "role": "assistant", "content": "",
+            "tool_calls": [{"id": "c1", "type": "function",
+                "function": {"name": "run_command", "arguments": "{}"}}]
+        });
+        llm.ensure_thought_signature(&mut assistant);
+        assert_eq!(
+            assistant.pointer("/tool_calls/0/extra_content/google/thought_signature"),
+            Some(&json!("skip_thought_signature_validator"))
+        );
+        // 非 Gemini 端点不注入
+        let llm2 = Llm {
+            base: "https://api.deepseek.com".into(),
+            ..Llm {
+                provider: "deepseek".into(),
+                key: "test".into(),
+                model: "deepseek-flash".into(),
+                base: String::new(),
+                max_tokens: 128,
+                think: "off".into(),
+                anthropic: false,
+            }
+        };
+        let mut a2 = assistant.clone();
+        a2["tool_calls"][0].as_object_mut().unwrap().remove("extra_content");
+        llm2.ensure_thought_signature(&mut a2);
+        assert!(a2.pointer("/tool_calls/0/extra_content").is_none());
     }
 
 }

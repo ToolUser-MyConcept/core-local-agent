@@ -6,23 +6,19 @@
 
 use serde_json::{json, Value};
 
-/// 60 秒缓存版：过期时后台线程刷新（SetupAPI 枚举不阻塞
-/// 3 秒状态轮询），先返回旧值。
+// Keep SetupAPI off the UI thread, with one poller shared by all panels.
 pub fn batteries_cached() -> Value {
-    use std::sync::Mutex;
-    static CACHE: Mutex<(f64, Option<Value>)> = Mutex::new((0.0, None));
-    let now = super::store::now_ts();
-    let mut slot = CACHE.lock().unwrap();
-    if now - slot.0 > 60.0 {
-        slot.0 = now; // 先占位防并发重复刷新
-        std::thread::spawn(|| {
-            let v = read_batteries();
-            CACHE.lock().unwrap().1 = Some(v);
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<Value>> = OnceLock::new();
+    let cache=CACHE.get_or_init(||Mutex::new(json!({"mouse":{"status":"checking","percent":null,"name":""},"keyboard":{"status":"checking","percent":null,"name":""}})));
+    static START: std::sync::Once = std::sync::Once::new();
+    START.call_once(|| {
+        std::thread::spawn(move || loop {
+            *cache.lock().unwrap() = read_batteries();
+            std::thread::sleep(std::time::Duration::from_secs(3));
         });
-    }
-    slot.1
-        .clone()
-        .unwrap_or_else(|| json!({"mouse": {"percent": null, "name": "", "status": "not_connected"}, "keyboard": {"percent": null, "name": "", "status": "not_connected"}}))
+    });
+    cache.lock().unwrap().clone()
 }
 
 /// {mouse: {percent, name} | null, keyboard: ...}
@@ -86,7 +82,7 @@ mod win {
     }
 
     const DIGCF_PRESENT: u32 = 0x2;
-    const DIGCF_ALLCLASSES: u32 = 0x4;
+
     const DEVPROP_TYPE_BYTE: u32 = 0x0003;
     const DEVPROP_TYPE_STRING: u32 = 0x0012;
 
@@ -123,11 +119,7 @@ mod win {
             hwnd_parent: *mut c_void,
             flags: u32,
         ) -> isize;
-        fn SetupDiEnumDeviceInfo(
-            set: isize,
-            index: u32,
-            data: *mut DevInfoData,
-        ) -> i32;
+        fn SetupDiEnumDeviceInfo(set: isize, index: u32, data: *mut DevInfoData) -> i32;
         fn SetupDiGetDevicePropertyW(
             set: isize,
             data: *mut DevInfoData,
@@ -194,60 +186,166 @@ mod win {
         }
     }
 
-    pub fn read() -> Value {
-        // 三态：有电量 / 已连接但不报电量 / 暂未连接。
-        // 只认带电量属性或蓝牙类外设——笔记本内置键盘/触控板
-        // 不算「外接鼠标键盘已连接」（2026-12-16 用户确认口径）。
-        let mut mouse: Value = json!({"percent": null, "name": "", "status": "not_connected"});
-        let mut keyboard: Value = json!({"percent": null, "name": "", "status": "not_connected"});
-        unsafe {
-            let set = SetupDiGetClassDevsW(
-                std::ptr::null(),
-                std::ptr::null(),
-                std::ptr::null_mut(),
-                DIGCF_PRESENT | DIGCF_ALLCLASSES,
-            );
-            if set == -1 {
-                return json!({"mouse": mouse, "keyboard": keyboard});
+    #[link(name = "cfgmgr32")]
+    extern "system" {
+        fn CM_Get_Parent(parent: *mut u32, node: u32, flags: u32) -> u32;
+        fn CM_Get_Device_IDW(node: u32, out: *mut u16, n: u32, flags: u32) -> u32;
+        fn CM_Get_DevNode_Status(status: *mut u32, problem: *mut u32, node: u32, flags: u32)
+            -> u32;
+        fn CM_Get_DevNode_PropertyW(
+            node: u32,
+            key: *const DevPropKey,
+            ty: *mut u32,
+            out: *mut u8,
+            n: *mut u32,
+            flags: u32,
+        ) -> u32;
+    }
+    fn node_property(node: u32, key: DevPropKey) -> Option<(u32, Vec<u8>)> {
+        let mut buf = vec![0u8; 1024];
+        let mut n = 1024;
+        let mut ty = 0;
+        if unsafe { CM_Get_DevNode_PropertyW(node, &key, &mut ty, buf.as_mut_ptr(), &mut n, 0) }
+            != 0
+        {
+            return None;
+        }
+        buf.truncate(n as usize);
+        Some((ty, buf))
+    }
+    fn bus_name(node: u32) -> Option<String> {
+        let key = DevPropKey {
+            fmtid: Guid {
+                d1: 0x540b947e,
+                d2: 0x8b40,
+                d3: 0x45bc,
+                d4: [0xa8, 0xa2, 0x6a, 0x0b, 0x89, 0x4c, 0xbd, 0xa2],
+            },
+            pid: 4,
+        };
+        let (ty, bytes) = node_property(node, key)?;
+        if ty != DEVPROP_TYPE_STRING {
+            return None;
+        }
+        let text = String::from_utf16_lossy(
+            &bytes
+                .chunks_exact(2)
+                .map(|v| u16::from_le_bytes([v[0], v[1]]))
+                .take_while(|v| *v != 0)
+                .collect::<Vec<_>>(),
+        );
+        (!text.trim().is_empty()).then_some(text)
+    }
+    fn device(mut node: u32, kind: &str, mut name: String) -> Option<(u8, Value)> {
+        let mut status = 0;
+        let mut problem = 0;
+        if unsafe { CM_Get_DevNode_Status(&mut status, &mut problem, node, 0) } != 0
+            || status & 8 == 0
+            || problem != 0
+        {
+            return None;
+        }
+        let mut battery = None;
+        let mut external = false;
+        let mut bus = None;
+        for _ in 0..8 {
+            let mut id = [0u16; 512];
+            if unsafe { CM_Get_Device_IDW(node, id.as_mut_ptr(), 512, 0) } != 0 {
+                break;
             }
-            let mut idx = 0u32;
-            loop {
-                let mut data = DevInfoData {
+            let id = String::from_utf16_lossy(&id).to_ascii_uppercase();
+            if id.starts_with("USB\\ROOT")
+                || id.starts_with("PCI\\")
+                || id.starts_with("ACPI\\")
+                || id.starts_with("ROOT\\")
+            {
+                break;
+            }
+            if id.starts_with("USB\\VID_")
+                || id.starts_with("BTHENUM\\")
+                || id.starts_with("BTHLEDEVICE\\")
+                || id.starts_with("BTHLE\\")
+            {
+                external = true
+            }
+            if battery.is_none() {
+                if let Some((DEVPROP_TYPE_BYTE, buf)) = node_property(node, key_battery()) {
+                    battery = buf.first().copied().filter(|v| *v <= 100)
+                }
+            }
+            if bus.is_none() {
+                bus = bus_name(node);
+            }
+            if id.starts_with("BTHENUM\\DEV_")
+                || id.starts_with("BTHLE\\DEV_")
+                || (id.starts_with("USB\\VID_") && !id.contains("&MI_"))
+            {
+                break;
+            }
+            let mut parent = 0;
+            if unsafe { CM_Get_Parent(&mut parent, node, 0) } != 0 {
+                break;
+            }
+            node = parent;
+        }
+        if !external && battery.is_none() {
+            return None;
+        }
+        if let Some(desc) = bus {
+            name = desc
+        }
+        let score =
+            1 + u8::from(classify("", &name) == Some(kind)) + 4 * u8::from(battery.is_some());
+        Some((
+            score,
+            json!({"name":name,"percent":battery,"status":if battery.is_some(){"ok"}else{"connected_no_battery"}}),
+        ))
+    }
+    fn read_kind(kind: &str, d1: u32) -> Value {
+        let guid = Guid {
+            d1,
+            d2: 0xe325,
+            d3: 0x11ce,
+            d4: [0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18],
+        };
+        let mut best = json!({"percent":null,"name":"","status":"not_connected"});
+        let mut score = 0;
+        unsafe {
+            let set =
+                SetupDiGetClassDevsW(&guid, std::ptr::null(), std::ptr::null_mut(), DIGCF_PRESENT);
+            if set == -1 {
+                best["status"] = json!("unavailable");
+                return best;
+            }
+            for i in 0..1024 {
+                let mut d = DevInfoData {
                     cb_size: std::mem::size_of::<DevInfoData>() as u32,
-                    class_guid: Guid { d1: 0, d2: 0, d3: 0, d4: [0; 8] },
+                    class_guid: guid,
                     dev_inst: 0,
                     reserved: 0,
                 };
-                if SetupDiEnumDeviceInfo(set, idx, &mut data) == 0 {
+                if SetupDiEnumDeviceInfo(set, i, &mut d) == 0 {
                     break;
                 }
-                idx += 1;
-                let class = prop_string(set, &mut data, &key_device(9));
-                let is_bluetooth = class.eq_ignore_ascii_case("bluetooth");
-                let battery = prop_bytes(set, &mut data, &key_battery())
-                    .filter(|(ty, buf)| *ty == DEVPROP_TYPE_BYTE && !buf.is_empty() && buf[0] <= 100)
-                    .map(|(_, buf)| buf[0]);
-                if battery.is_none() && !is_bluetooth {
-                    continue;
+                let mut name = prop_string(set, &mut d, &key_device(14));
+                if name.is_empty() {
+                    name = prop_string(set, &mut d, &key_device(2));
                 }
-                let name = prop_string(set, &mut data, &key_device(14));
-                let Some(kind) = classify(&class, &name) else { continue };
-                let slot = if kind == "mouse" { &mut mouse } else { &mut keyboard };
-                // 有电量的优先覆盖「已连接无电量」占位
-                if slot["percent"].is_number() {
-                    continue;
+                if let Some((rank, value)) = device(d.dev_inst, kind, name) {
+                    if rank > score {
+                        score = rank;
+                        best = value;
+                    }
                 }
-                *slot = match battery {
-                    Some(p) => json!({"percent": p, "name": name, "status": "ok"}),
-                    None => json!({"percent": null, "name": name, "status": "connected_no_battery"}),
-                };
             }
             SetupDiDestroyDeviceInfoList(set);
         }
-        json!({"mouse": mouse, "keyboard": keyboard})
+        best
+    }
+    pub fn read() -> Value {
+        json!({"mouse":read_kind("mouse",0x4d36e96f),"keyboard":read_kind("keyboard",0x4d36e96b)})
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::classify;
@@ -255,7 +353,10 @@ mod tests {
     #[test]
     fn classify_by_class_and_name() {
         assert_eq!(classify("Mouse", "HID-compliant mouse"), Some("mouse"));
-        assert_eq!(classify("Keyboard", "HID Keyboard Device"), Some("keyboard"));
+        assert_eq!(
+            classify("Keyboard", "HID Keyboard Device"),
+            Some("keyboard")
+        );
         assert_eq!(classify("Bluetooth", "MX Master Mouse"), Some("mouse"));
         assert_eq!(classify("Bluetooth", "无线键盘 K380"), Some("keyboard"));
         assert_eq!(classify("Bluetooth", "Baseus Bowie M2s"), None);

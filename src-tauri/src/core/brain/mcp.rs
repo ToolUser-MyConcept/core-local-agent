@@ -551,32 +551,6 @@ impl McpClient {
     ) -> String {
         let mode = cfg_str(cfg, "permission_mode");
         let args_text = arguments.to_string();
-        let decision = gate.decide(&DecideRequest {
-            kind: "check".into(),
-            action: "mcp_call".into(),
-            args_text: args_text.clone(),
-            check: "mcp".into(),
-            ..Default::default()
-        });
-        if !decision.allowed {
-            return if decision.reason.starts_with("硬拦截") {
-                decision.reason
-            } else {
-                format!("硬拦截：{}。任何档位都不执行。", decision.reason)
-            };
-        }
-        if let Some(why) = policy::args_protected_reason(&args_text, &gate.roots) {
-            gate.audit.write(
-                "mcp_call",
-                &format!("{server}.{tool}"),
-                mode,
-                &format!("hard-denied: {why}"),
-                "",
-            );
-            return format!(
-                "硬拦截：MCP 参数触碰受保护路径（{why}），任何档位都不执行。"
-            );
-        }
         let entry = match manifest_entry(paths, cfg, server) {
             Ok((_spec, entry)) => entry,
             Err(e) => {
@@ -619,13 +593,15 @@ impl McpClient {
             permission_label(tool_entry["permission"].as_str()),
             truncate_chars(&args_text, 400)
         );
+        // 一次判定：硬检（含放行名单）+ 档位审批，避免双弹窗
         let decision = gate.decide(&DecideRequest {
-            kind: "approve_only".into(),
+            kind: "exec".into(),
             action: "mcp_call".into(),
             tool: format!("{server}.{tool}"),
             args_text: args_text.clone(),
             title: "调用 MCP 工具".into(),
             detail: detail.clone(),
+            check: "mcp".into(),
             ..Default::default()
         });
         if !decision.allowed {
